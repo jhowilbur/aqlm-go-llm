@@ -1,0 +1,31 @@
+# Version control
+.git
+.gitignore
+
+# Models (should be mounted via volume)
+models/
+
+# Binaries and build artifacts
+bin/
+dist/
+builds/
+*.exe
+*.test
+*.out
+*.log
+aqlm-inference
+aqlm-go
+test-docker-build
+
+# Dependency directories
+vendor/
+
+# Go workspace
+go.work
+go.work.sum
+
+# IDE settings
+.idea/
+.vscode/
+*.swp
+*.swo
