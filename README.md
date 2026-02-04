@@ -1,0 +1,220 @@
+# AQLM Go Inference Engine
+
+A pure Go implementation of a Transformer-based Large Language Model (LLM) inference runtime, specifically designed to run **Llama 3.2 1B** models quantized using **AQLM (Adaptive Quantization Learning Method)**.
+
+## Features
+
+- Pure Go implementation with no C/C++ dependencies
+- Custom AQLM dequantization with optimized codebook lookups
+- Parallelized matrix operations using Go's native concurrency
+- Interactive chat interface with conversation history
+- Memory-efficient KV cache for fast token generation
+- SafeTensors format support for efficient model loading
+
+## Prerequisites
+
+- **Go 1.25.5 or higher**
+- **AQLM Quantized Llama 3.2 1B Model** files:
+  - `model.safetensors` - Model weights
+  - `tokenizer.json` - Tokenizer configuration
+  - Place these in `./models/llama-3.2-1b-aqlm/`
+
+## Installation
+
+Clone the repository and install dependencies:
+
+```bash
+git clone <your-repo-url>
+cd aqlm-go
+go mod download
+```
+
+## Running the Project
+
+### Option 1: Using `go run` (Development)
+
+The simplest way to run the project for development and testing:
+
+```bash
+go run .
+```
+
+This will:
+1. Load the tokenizer from `./models/llama-3.2-1b-aqlm/tokenizer.json`
+2. Load model weights from `./models/llama-3.2-1b-aqlm/model.safetensors`
+3. Initialize the transformer engine with 16 layers
+4. Start an interactive chat session
+
+#### Debug Mode
+
+To see the conversation context and token details:
+
+```bash
+go run . -debug
+```
+
+#### Building a Binary
+
+For better performance, compile the binary first:
+
+```bash
+go build -o aqlm-inference .
+./aqlm-inference
+```
+
+### Option 2: Using Docker
+
+Docker provides a consistent runtime environment and easier deployment.
+
+#### Build the Docker Image
+
+```bash
+docker build -t aqlm-inference .
+```
+
+The Dockerfile uses a multi-stage build:
+- **Stage 1**: Compiles the Go binary in a `golang:1.25-alpine` container
+- **Stage 2**: Creates a minimal `scratch` image with only the binary
+
+#### Run with Docker
+
+You **must** mount the models directory as a volume since the Docker image doesn't include model files:
+
+```bash
+docker run -it \
+  -v $(pwd)/models:/app/models \
+  aqlm-inference
+```
+
+**Explanation:**
+- `-it` - Interactive mode with terminal
+- `-v $(pwd)/models:/app/models` - Mounts your local `models/` directory to `/app/models` in the container
+- `aqlm-inference` - The image name
+
+#### Docker with Debug Mode
+
+```bash
+docker run -it \
+  -v $(pwd)/models:/app/models \
+  aqlm-inference -debug
+```
+
+## Usage
+
+Once running, you'll see:
+
+```
+Loading tokenizer...
+Loading model from ./models/llama-3.2-1b-aqlm/model.safetensors ...
+Loading Embeddings...
+Loading Layers...
+................
+Layers Loaded.
+Prefilling system prompt... Done.
+
+--- LLM Chat Start ---
+Type 'exit' or 'quit' to end the session.
+
+User: 
+```
+
+Type your message and press Enter. The AI will respond using the loaded model.
+
+### Example Interaction
+
+```
+User: What is the capital of France?
+AI: The capital of France is Paris.
+
+User: Tell me a fun fact about it.
+AI: Paris is known as the "City of Light" because it was one of the first European cities to use gas street lighting extensively.
+
+User: exit
+Bye!
+```
+
+## Project Structure
+
+```
+.
+├── main.go              # Entry point: chat loop and model initialization
+├── engine.go            # Transformer architecture and forward pass
+├── aqlm_buffered.go     # Optimized zero-allocation matrix multiplication
+├── layer.go             # Layer definitions and structures
+├── math.go              # Mathematical utilities
+├── tokenizer.go         # Text encoding/decoding
+├── go.mod               # Go module dependencies
+├── go.sum               # Dependency checksums
+├── Dockerfile           # Multi-stage Docker build
+├── ARCHITECTURE.md      # Detailed architecture documentation
+└── models/
+    └── llama-3.2-1b-aqlm/
+        ├── model.safetensors
+        ├── tokenizer.json
+        └── config.json
+```
+
+## Performance Notes
+
+- **First Token Latency**: Depends on prompt length (prefill phase)
+- **Generation Speed**: ~1-5 tokens/second on modern CPUs (varies by hardware)
+- **Memory Usage**: ~2-3GB RAM for the 1B parameter model
+- **Parallelization**: Automatically uses all available CPU cores
+
+## Configuration
+
+The model configuration is hardcoded in `main.go`:
+
+```go
+t := &Transformer{
+    HiddenDim:  2048,   // Llama 3.2 1B hidden dimension
+    VocabSize:  128256, // Llama 3.2 vocabulary size
+    Layers:     make([]*LlamaLayer, 16), // 16 transformer layers
+    ...
+}
+```
+
+Generation parameters in the sampling function:
+- **Temperature**: 0.7 (controls randomness)
+- **Top-P**: 0.9 (nucleus sampling threshold)
+- **Max Tokens**: 200 per response
+
+## Troubleshooting
+
+### Model files not found
+
+```
+Failed to read model: open ./models/llama-3.2-1b-aqlm/model.safetensors: no such file or directory
+```
+
+**Solution**: Ensure model files are in the correct directory structure.
+
+### Out of memory
+
+**Solution**: The 1B model requires ~2-3GB RAM. Close other applications or use a machine with more memory.
+
+### Docker volume mount issues
+
+**Solution**: Use absolute paths or ensure you're running from the project root:
+
+```bash
+docker run -it -v /absolute/path/to/models:/app/models aqlm-inference
+```
+
+## Architecture
+
+For detailed architecture documentation, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
+Key components:
+- **AQLM Quantization**: 2-codebook, 8-bit vector quantization for efficient inference
+- **Grouped Query Attention (GQA)**: Optimized attention mechanism
+- **RoPE**: Rotary Positional Embeddings for position encoding
+- **KV Cache**: Stores past key-value pairs to avoid recomputation
+
+## License
+
+[Add your license here]
+
+## Contributing
+
+[Add contribution guidelines here]
