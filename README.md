@@ -14,20 +14,47 @@ A pure Go implementation of a Transformer-based Large Language Model (LLM) infer
 ## Prerequisites
 
 - **Go 1.25.5 or higher**
-- **AQLM Quantized Llama 3.2 1B Model** files:
+- **Python 3** (standard library only) to download the model
+- **AQLM Quantized Llama 3.2 1B Model** files in `./models/llama-3.2-1b-aqlm/`:
   - `model.safetensors` - Model weights
   - `tokenizer.json` - Tokenizer configuration
-  - Place these in `./models/llama-3.2-1b-aqlm/`
 
 ## Installation
 
 Clone the repository and install dependencies:
 
 ```bash
-git clone <your-repo-url>
-cd aqlm-go
+git clone https://github.com/jhowilbur/aqlm-go-llm.git
+cd aqlm-go-llm
 go mod download
 ```
+
+### Download the model
+
+```bash
+python3 scripts/download_model.py
+```
+
+This downloads about 1.3 GB and writes `models/llama-3.2-1b-aqlm/model.safetensors`,
+`tokenizer.json` and `config.json`. No single-file copy of this model is published, so the
+script fetches the 370 per-tensor files the engine needs from
+[galqiwi/llama-3.2-1b-aqlm-pv-2x8-f32-int8-and-nf4-emb](https://huggingface.co/galqiwi/llama-3.2-1b-aqlm-pv-2x8-f32-int8-and-nf4-emb)
+(AQLM-PV, 2 codebooks x 8 bits) and merges them. The tokenizer comes from
+[unsloth/Llama-3.2-1B-Instruct](https://huggingface.co/unsloth/Llama-3.2-1B-Instruct), an ungated
+copy of Meta's. If it stops halfway, run it again: finished pieces are skipped.
+
+## Testing
+
+```bash
+go test -short ./...   # unit tests, no model needed (well under a second)
+go test ./...          # also runs the real model end to end (~5 s, ~4 GB RAM)
+```
+
+The unit tests check the AQLM matrix multiply against a naive dequantize-then-multiply
+reference, safetensors loading (uint8 and int16 codes), F32/BF16/F16 conversion, RoPE,
+RMSNorm, softmax, SiLU, top-p sampling, logits projection and the tokenizer. The real-model
+test asks "What is the capital of France?" with greedy decoding and expects "Paris"; it is
+skipped automatically when the model has not been downloaded.
 
 ## Running the Project
 
@@ -137,7 +164,8 @@ Bye!
 
 ```
 .
-├── main.go              # Entry point: chat loop and model initialization
+├── main.go              # Entry point: chat loop
+├── model.go             # LoadModel: reads the safetensors weights
 ├── engine.go            # Transformer architecture and forward pass
 ├── aqlm_buffered.go     # Optimized zero-allocation matrix multiplication
 ├── layer.go             # Layer definitions and structures
@@ -147,6 +175,9 @@ Bye!
 ├── go.sum               # Dependency checksums
 ├── Dockerfile           # Multi-stage Docker build
 ├── ARCHITECTURE.md      # Detailed architecture documentation
+├── *_test.go            # Unit tests and the real-model test
+├── scripts/
+│   └── download_model.py  # Downloads and merges the model weights
 └── models/
     └── llama-3.2-1b-aqlm/
         ├── model.safetensors
