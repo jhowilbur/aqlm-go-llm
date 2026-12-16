@@ -263,3 +263,145 @@ func TestSampleTopPStaysInNucleus(t *testing.T) {
 		}
 	}
 }
+
+func benchMatVec(b *testing.B, rows, in int) {
+	r := rand.New(rand.NewSource(1))
+	l := randomLayer(r, rows, in)
+	x := make([]float32, in)
+	for i := range x {
+		x[i] = r.Float32()
+	}
+	out := make([]float32, rows)
+	lut := make([]float32, 1024*2*256)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		l.ParallelMatVecBuffered(x, out, lut)
+	}
+}
+
+func BenchmarkMatVecQ(b *testing.B)    { benchMatVec(b, 2048, 2048) }
+func BenchmarkMatVecKV(b *testing.B)   { benchMatVec(b, 512, 2048) }
+func BenchmarkMatVecUp(b *testing.B)   { benchMatVec(b, 8192, 2048) }
+func BenchmarkMatVecDown(b *testing.B) { benchMatVec(b, 2048, 8192) }
+
+func TestTopCandidatesMatchesFullSort(t *testing.T) {
+	r := rand.New(rand.NewSource(5))
+	for trial := 0; trial < 20; trial++ {
+		logits := make([]float32, 5000)
+		spread := float32(trial%4+1) * 3 // from flat to peaked distributions
+		for i := range logits {
+			logits[i] = r.Float32() * spread
+		}
+		probs := softmax(logits)
+		got := topCandidates(probs, 0.9)
+		full := make([]int, len(probs))
+		for i := range full {
+			full[i] = i
+		}
+		quickSort(full, probs, 0, len(full)-1)
+		var mass float32
+		for i := 0; mass < 0.9; i++ {
+			if probs[got[i]] != probs[full[i]] {
+				t.Fatalf("trial %d rank %d: %v vs %v", trial, i, probs[got[i]], probs[full[i]])
+			}
+			mass += probs[got[i]]
+		}
+	}
+}
+
+func TestDot4(t *testing.T) {
+	a := []float32{1, 2, 3, 4, 5, 6, 7}
+	b := []float32{7, 6, 5, 4, 3, 2, 1}
+	if got := dot4(a, b); got != DotProduct(a, b) {
+		t.Fatalf("dot4 = %v, want %v", got, DotProduct(a, b))
+	}
+}
+
+func TestMultiMatVecMatchesSingle(t *testing.T) {
+	r := rand.New(rand.NewSource(11))
+	a, b, c := randomLayer(r, 64, 128), randomLayer(r, 17, 128), randomLayer(r, 33, 256)
+	in1 := make([]float32, 128)
+	in2 := make([]float32, 256)
+	for i := range in1 {
+		in1[i] = r.Float32() - 0.5
+	}
+	for i := range in2 {
+		in2[i] = r.Float32() - 0.5
+	}
+	oa, ob, oc := make([]float32, 64), make([]float32, 17), make([]float32, 33)
+	MultiMatVec([]MatVecJob{{a, in1, oa}, {b, in1, ob}, {c, in2, oc}}, nil)
+	checkClose(t, "a", oa, naiveMatVec(a, in1, 64))
+	checkClose(t, "b", ob, naiveMatVec(b, in1, 17))
+	checkClose(t, "c", oc, naiveMatVec(c, in2, 33))
+}
+
+// Partial last tiles, row counts that are not multiples of 4, and tiny inputs.
+func TestMatVecTileAndRowEdges(t *testing.T) {
+	r := rand.New(rand.NewSource(7))
+	for _, rows := range []int{1, 2, 3, 5, 7, 9, 63, 65, 130} {
+		for _, in := range []int{8, 512, 520, 600, 1032, 8200} {
+			l := randomLayer(r, rows, in)
+			x := make([]float32, in)
+			for i := range x {
+				x[i] = r.Float32()*2 - 1
+			}
+			got := make([]float32, rows)
+			l.ParallelMatVecBuffered(x, got, nil)
+			checkClose(t, "tile-edge", got, naiveMatVec(l, x, rows))
+		}
+	}
+}
+
+func TestMultiMatVecWithGenericFallback(t *testing.T) {
+	r := rand.New(rand.NewSource(8))
+	a, c := randomLayer(r, 33, 600), randomLayer(r, 40, 600)
+	b := &Layer{M: 1, Entries: 256, VectorLength: 8} // not 2x8: generic path
+	b.Codebooks = make([]float32, 256*8)
+	for i := range b.Codebooks {
+		b.Codebooks[i] = r.Float32() - 0.5
+	}
+	b.Scales = make([]float32, 16)
+	for i := range b.Scales {
+		b.Scales[i] = 1
+	}
+	b.Codes = make([]uint8, 16*(600/8))
+	for i := range b.Codes {
+		b.Codes[i] = uint8(r.Intn(256))
+	}
+	x := make([]float32, 600)
+	for i := range x {
+		x[i] = r.Float32() - 0.5
+	}
+	oa, ob, oc := make([]float32, 33), make([]float32, 16), make([]float32, 40)
+	MultiMatVec([]MatVecJob{{a, x, oa}, {b, x, ob}, {c, x, oc}}, nil)
+	checkClose(t, "a", oa, naiveMatVec(a, x, 33))
+	checkClose(t, "c", oc, naiveMatVec(c, x, 40))
+	ref := make([]float32, 16)
+	b.ParallelMatVec(x, ref)
+	checkClose(t, "b", ob, ref)
+}
+
+func TestTopCandidatesEdgeCases(t *testing.T) {
+	const n = 20000
+	r := rand.New(rand.NewSource(3))
+	logits := make([]float32, n)
+	for i := range logits {
+		logits[i] = float32(r.NormFloat64()) * 4
+	}
+	probs := softmax(logits)
+	for _, p := range []float32{1, 1.5} { // nothing can be skipped: full sort
+		if got := topCandidates(probs, p); len(got) != n {
+			t.Errorf("p=%v: %d candidates, want all %d", p, len(got), n)
+		}
+	}
+	equal := make([]float32, n)
+	for i := range equal {
+		equal[i] = 1 / float32(n)
+	}
+	if got := topCandidates(equal, 0.9); len(got) != n {
+		t.Errorf("all-equal: %d candidates, want %d", len(got), n)
+	}
+	if got := topCandidates(make([]float32, 10), 0.9); len(got) != 10 {
+		t.Errorf("all-zero: %d candidates", len(got))
+	}
+}

@@ -187,10 +187,38 @@ Bye!
 
 ## Performance Notes
 
-- **First Token Latency**: Depends on prompt length (prefill phase)
-- **Generation Speed**: ~1-5 tokens/second on modern CPUs (varies by hardware)
-- **Memory Usage**: ~2-3GB RAM for the 1B parameter model
-- **Parallelization**: Automatically uses all available CPU cores
+- **Generation Speed**: about 11-16 tokens/second greedy decoding on a Ryzen 5 7500F
+  (6 cores / 12 threads), measured while the machine was also busy with other jobs
+  (the original kernel measured 8-10.5 tokens/second in the same runs).
+- **Memory Usage**: about 4 GB RAM peak (the float32 output head alone is 1 GB)
+- **Parallelization**: Uses all available CPU cores; idle cores pick up the next chunk of work
+
+### Benchmarking
+
+```bash
+go build -o aqlm-inference .
+./aqlm-inference -bench "Write a short paragraph about the history of Paris." -bench-tokens 60
+./aqlm-inference -bench "..." -cpuprofile cpu.prof   # then: go tool pprof -top aqlm-inference cpu.prof
+go test -run XXX -bench MatVec .                     # kernel micro-benchmarks
+```
+
+`-bench` uses greedy decoding, so the text is deterministic and can be compared between versions.
+
+### Where the time goes
+
+On CPU in pure Go this engine is limited by arithmetic, not memory: about 98% of decode time
+is three loops: AQLM lookup-and-sum (~56%), the output head (~27%) and building the lookup
+tables (~11%). The attention matrix kernel moves about 3 GB/s of codes, far below RAM bandwidth.
+That is why GPU tricks that trade extra compute for fewer memory reads (speculative decoding
+such as DFlash, batched verification) do not speed it up: checking k drafted tokens costs about
+k times the lookups. The kernel optimizations used instead:
+
+- codebooks stored transposed (`[M][8][256]`) so each lookup table is built from contiguous rows
+- rows summed four at a time over cache-sized tiles (64 blocks = 128 KB of lookup table)
+- bounds checks removed with fixed-size array views (uint8 codes index `[256]float32` directly)
+- Q/K/V and Gate/Up run in one parallel phase each, with dynamic work chunks
+- the output head uses four independent accumulators
+- top-p sampling sorts only tokens that can reach the nucleus instead of all 128,256
 
 ## Configuration
 
