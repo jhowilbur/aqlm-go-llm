@@ -244,6 +244,9 @@ func (d *Device) AllocHost(n int) (*HostBuffer, error) {
 // F32 views the buffer as float32s.
 func (h *HostBuffer) F32() []float32 { return unsafe.Slice((*float32)(h.Ptr), h.Size/4) }
 
+// Bytes views the buffer as bytes.
+func (h *HostBuffer) Bytes() []byte { return unsafe.Slice((*byte)(h.Ptr), h.Size) }
+
 // Run calls fn with the device locked and its context current on this OS thread. Inside fn,
 // use only the *Locked functions, which queue work on the default stream without locking.
 func (d *Device) Run(fn func() error) error { return d.do(fn) }

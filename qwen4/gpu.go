@@ -40,6 +40,7 @@ type GPUBackend struct {
 	dbuf         *cuda.Buffer // [slots+1][NEmbd] down outputs and the shared expert
 	shg          *cuda.Buffer
 	shu          *cuda.Buffer
+	stage        *cuda.HostBuffer // pinned staging for the experts copied into the caches
 	ExpertLayers int // layers with an expert cache on the GPU
 	ExpertSlots  int // cache slots per layer (of NExpert experts)
 	Swaps        int // experts copied into the caches so far
@@ -55,7 +56,7 @@ type gpuExperts struct {
 	gs, us, ds     uint64  // bytes per expert
 	slotOf         []int16 // expert -> slot, or -1
 	expOf          []int16 // slot -> expert, or -1
-	count          []uint32
+	stats          *expStats
 }
 
 func iqType(t quant.Type) (cuda.IQType, bool) {
@@ -83,37 +84,71 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 	shG, shU, shD := g.mats[lw.gateShexp], g.mats[lw.upShexp], g.mats[lw.downShexp]
 	nff, n := lw.gateExps.Rows, lw.downExps.Rows
 	nsh := lw.gateShexp.Rows
-	var ids0, ids1 uint32
-	var hits [8]int
+	ge.stats.use(sel)
+
+	// order[k] is the position in sel of the k-th expert computed on the GPU: the hits, then the
+	// misses brought into the cache; slots[k] is its cache slot
+	var order, slots [8]int
 	var miss []int
 	nh := 0
 	for i, e := range sel {
-		ge.count[e]++
 		if sl := ge.slotOf[e]; sl >= 0 {
-			if nh < 4 {
-				ids0 |= uint32(sl) << (8 * nh)
-			} else {
-				ids1 |= uint32(sl) << (8 * (nh - 4))
-			}
-			hits[nh] = i
+			order[nh], slots[nh] = i, int(sl)
 			nh++
 			onDev[i] = true
 		} else {
 			onDev[i] = false
-			miss = append(miss, e)
+		}
+	}
+	nGPU := nh
+	if UploadMisses {
+		for i, e := range sel {
+			if onDev[i] {
+				continue
+			}
+			sl := ge.stats.victim(ge.expOf)
+			if sl < 0 {
+				miss = append(miss, e)
+				continue
+			}
+			if old := ge.expOf[sl]; old >= 0 {
+				ge.slotOf[old] = -1
+			}
+			ge.slotOf[e] = int16(sl)
+			ge.expOf[sl] = int16(e)
+			order[nGPU], slots[nGPU] = i, sl
+			nGPU++
+			onDev[i] = true
+		}
+	} else {
+		for i, e := range sel {
+			if !onDev[i] {
+				miss = append(miss, e)
+			}
 		}
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.Hits += nh
-	g.Misses += len(miss)
+	g.Misses += len(sel) - nh
+	g.Swaps += nGPU - nh
 	blk := [3]uint32{256, 1, 1}
 	cols := lw.gateExps.Cols
 	copy(g.xh.F32(), x[:cols])
 	var err error
-	iq := func(t cuda.IQType, w *cuda.Buffer, estr uint64, xp, yp uintptr, rows, cols, xstr int) {
+	pack := func(k0, cnt int) (ids0, ids1 uint32) {
+		for j := 0; j < cnt; j++ {
+			if j < 4 {
+				ids0 |= uint32(slots[k0+j]) << (8 * j)
+			} else {
+				ids1 |= uint32(slots[k0+j]) << (8 * (j - 4))
+			}
+		}
+		return
+	}
+	iq := func(t cuda.IQType, w *cuda.Buffer, estr uint64, xp, yp uintptr, rows, cols, xstr, cnt int, ids0, ids1 uint32) {
 		if err == nil {
-			err = g.iqFn[t].LaunchLocked([3]uint32{uint32((rows + 7) / 8), uint32(nh), 1}, blk, 0,
+			err = g.iqFn[t].LaunchLocked([3]uint32{uint32((rows + 7) / 8), uint32(cnt), 1}, blk, 0,
 				w.Ptr, xp, yp, g.iqTab[t].Ptr, g.sgn.Ptr, uint32(rows), uint32(cols), estr, uint32(xstr), ids0, ids1)
 		}
 	}
@@ -127,20 +162,47 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 			err = g.siluFn.LaunchLocked([3]uint32{uint32((cnt + 255) / 256), 1, 1}, blk, 0, a, b, uint32(cnt))
 		}
 	}
-	// queue everything; the CPU works on the misses while the GPU runs it
+	// experts k0..k0+cnt-1 of order: outputs at row k of gbuf/ubuf/dbuf
+	experts := func(k0, cnt int) {
+		if cnt == 0 {
+			return
+		}
+		ids0, ids1 := pack(k0, cnt)
+		gp := g.gbuf.Ptr + uintptr(4*k0*nff)
+		up := g.ubuf.Ptr + uintptr(4*k0*nff)
+		iq(ge.gt, ge.gate, ge.gs, g.xbuf.Ptr, gp, nff, cols, 0, cnt, ids0, ids1)
+		iq(ge.ut, ge.up, ge.us, g.xbuf.Ptr, up, nff, cols, 0, cnt, ids0, ids1)
+		silu(gp, up, cnt*nff)
+		// down reads expert k's activations at gbuf[k*nff]: the kernel's input stride
+		iq(ge.dt, ge.down, ge.ds, gp, g.dbuf.Ptr+uintptr(4*k0*n), n, nff, nff, cnt, ids0, ids1)
+	}
 	rerr := g.Dev.Run(func() error {
 		err = cuda.CopyHtoDLocked(g.xbuf, 0, g.xh, 0, 4*cols)
-		if nh > 0 {
-			iq(ge.gt, ge.gate, ge.gs, g.xbuf.Ptr, g.gbuf.Ptr, nff, cols, 0)
-			iq(ge.ut, ge.up, ge.us, g.xbuf.Ptr, g.ubuf.Ptr, nff, cols, 0)
-			silu(g.gbuf.Ptr, g.ubuf.Ptr, nh*nff)
-			// down reads slot k's activations at gbuf[k*nff]: the kernel's input stride
-			iq(ge.dt, ge.down, ge.ds, g.gbuf.Ptr, g.dbuf.Ptr, n, nff, nff)
-		}
+		// the hits and the shared expert run while the CPU stages the misses
+		experts(0, nh)
 		q8(shG, lw.gateShexp, g.xbuf.Ptr, g.shg.Ptr)
 		q8(shU, lw.upShexp, g.xbuf.Ptr, g.shu.Ptr)
 		silu(g.shg.Ptr, g.shu.Ptr, nsh)
 		q8(shD, lw.downShexp, g.shg.Ptr, g.dbuf.Ptr+uintptr(8*n*4))
+		if nGPU > nh {
+			stage := g.stage.Bytes()
+			off := 0
+			up := func(buf *cuda.Buffer, x *Experts, str uint64, e, sl int) {
+				src := x.Data[e*x.perExpt : (e+1)*x.perExpt]
+				copy(stage[off:], src)
+				if err == nil {
+					err = cuda.CopyHtoDLocked(buf, sl*int(str), g.stage, off, len(src))
+				}
+				off += len(src)
+			}
+			for k := nh; k < nGPU; k++ {
+				e, sl := sel[order[k]], slots[k]
+				up(ge.gate, lw.gateExps, ge.gs, e, sl)
+				up(ge.up, lw.upExps, ge.us, e, sl)
+				up(ge.down, lw.downExps, ge.ds, e, sl)
+			}
+			experts(nh, nGPU-nh)
+		}
 		if err == nil {
 			err = cuda.CopyDtoHLocked(g.yh, 0, g.dbuf, 0, 4*9*n)
 		}
@@ -154,57 +216,12 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 		panic(fmt.Sprintf("qwen4: GPU MoE %s: %v", lw.gateExps.Name, rerr))
 	}
 	host := g.yh.F32()
-	for k := 0; k < nh; k++ {
-		i := hits[k]
+	for k := 0; k < nGPU; k++ {
+		i := order[k]
 		copy(ys[i*n:(i+1)*n], host[k*n:(k+1)*n])
 	}
 	copy(ys[len(sel)*n:(len(sel)+1)*n], host[8*n:9*n])
-
-	// cache maintenance: bring in one missed expert if it is used more than the coldest one
-	if len(miss) > 0 {
-		best := miss[0]
-		for _, e := range miss[1:] {
-			if ge.count[e] > ge.count[best] {
-				best = e
-			}
-		}
-		victim, vc := -1, ^uint32(0)
-		for sl, e := range ge.expOf {
-			if e < 0 {
-				victim, vc = sl, 0
-				break
-			}
-			if c := ge.count[e]; c < vc {
-				victim, vc = sl, c
-			}
-		}
-		if victim >= 0 && (ge.expOf[victim] < 0 || ge.count[best] > vc+1) {
-			g.loadExpert(lw, ge, best, victim)
-		}
-	}
 	return true
-}
-
-// loadExpert copies expert e's gate, up and down rows into cache slot sl.
-func (g *GPUBackend) loadExpert(lw *layerWeights, ge *gpuExperts, e, sl int) {
-	if old := ge.expOf[sl]; old >= 0 {
-		ge.slotOf[old] = -1
-	}
-	cp := func(buf *cuda.Buffer, x *Experts, str uint64) error {
-		return cuda.Upload(g.Dev, buf, sl*int(str), x.Data[e*x.perExpt:(e+1)*x.perExpt])
-	}
-	if err := cp(ge.gate, lw.gateExps, ge.gs); err != nil {
-		panic(err)
-	}
-	if err := cp(ge.up, lw.upExps, ge.us); err != nil {
-		panic(err)
-	}
-	if err := cp(ge.down, lw.downExps, ge.ds); err != nil {
-		panic(err)
-	}
-	ge.slotOf[e] = int16(sl)
-	ge.expOf[sl] = int16(e)
-	g.Swaps++
 }
 
 // enableExperts sets up the expert caches: every layer whose experts are i-quants gets the same
@@ -284,6 +301,13 @@ func (g *GPUBackend) enableExperts(m *Model, reserveMiB int) error {
 	if slots < c.NExpertUsed {
 		return nil
 	}
+	maxPer := 0
+	for _, lw := range layers {
+		maxPer = max(maxPer, lw.gateExps.perExpt+lw.upExps.perExpt+lw.downExps.perExpt)
+	}
+	if g.stage, err = dev.AllocHost(8 * maxPer); err != nil {
+		return err
+	}
 	g.iq = map[*layerWeights]*gpuExperts{}
 	for _, lw := range layers {
 		gt, _ := iqType(lw.gateExps.Type)
@@ -291,7 +315,7 @@ func (g *GPUBackend) enableExperts(m *Model, reserveMiB int) error {
 		dt, _ := iqType(lw.downExps.Type)
 		ge := &gpuExperts{gt: gt, ut: ut, dt: dt,
 			gs: uint64(lw.gateExps.perExpt), us: uint64(lw.upExps.perExpt), ds: uint64(lw.downExps.perExpt),
-			slotOf: make([]int16, c.NExpert), expOf: make([]int16, slots), count: make([]uint32, c.NExpert)}
+			slotOf: make([]int16, c.NExpert), expOf: make([]int16, slots), stats: newExpStats(c.NExpert)}
 		for i := range ge.slotOf {
 			ge.slotOf[i] = -1
 		}

@@ -54,6 +54,10 @@ func maybeGPU(t *testing.T, m *Model) {
 	if v := os.Getenv("QWEN4_SLOTS"); v != "" {
 		MaxExpertSlots, _ = strconv.Atoi(v)
 	}
+	if os.Getenv("QWEN4_UPLOAD") == "0" {
+		UploadMisses = false
+		t.Cleanup(func() { UploadMisses = true })
+	}
 	start := time.Now()
 	g, err := EnableGPU(m, mib)
 	if err != nil {
