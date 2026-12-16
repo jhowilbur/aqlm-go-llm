@@ -185,6 +185,58 @@ Bye!
         └── config.json
 ```
 
+## Qwen4-35B-A3B (GGUF) engine
+
+Besides the AQLM Llama engine, the repo runs **Qwen4-35B-A3B** (GGUF arch `qwen4exp`) in pure Go, with
+an optional GPU path that still needs no cgo and no CUDA toolkit.
+
+| Package | What it does |
+|---|---|
+| `gguf/` | Memory-mapped GGUF reader (split files merged automatically) |
+| `quant/` | Dequantization, dot products and parallel mat-vec for the llama.cpp quant types (F32/F16/BF16, Q4_0…Q8_0, K-quants, IQ2/IQ3/IQ4), bit-exact against gguf-py |
+| `bpe/` | Qwen4 byte-level BPE tokenizer and chat template, token-exact against llama.cpp |
+| `qwen4/` | The model: hyper-connections (4 streams), Gated DeltaNet linear attention, gated full attention, 256-expert MoE with a shared expert, PLE n-gram embeddings |
+| `cuda/` | NVIDIA driver bindings through [purego](https://github.com/ebitengine/purego) plus hand-written PTX kernels (int8 mat-vec, IQ2/IQ3 experts, Gated DeltaNet, hyper-connection mixer) |
+| `cmd/qwen4/` | Command-line chat / completion |
+
+Put the model under `models/qwen4/` (or pass `-m` / set `QWEN4_MODEL`). Build with
+`GOEXPERIMENT=simd` (Go 1.26+) for the AVX2 expert kernels on amd64; without it a scalar fallback is used.
+
+```bash
+GOEXPERIMENT=simd go build -o qwen4 ./cmd/qwen4
+./qwen4 -p "What is the capital of France?"          # CPU only
+./qwen4 -gpu -p "Explain why the sky is blue."      # dense weights on the GPU, experts on the CPU
+./qwen4 -raw -p "The capital of France is" -n 16    # plain continuation, no chat template
+./qwen4 -gpu                                        # interactive chat
+```
+
+With `-gpu` the dense weights (attention, linear attention, hyper-connection mixers, shared experts and
+the output head, about 2.4 GB as int8 with one scale per 32 weights) are uploaded to GPU 0, and the
+linear-attention layers and mixers run whole on the GPU with their state kept there. The remaining
+memory holds a per-layer cache of the most used routed experts in their GGUF format (least-frequently
+used replacement); experts that miss the cache run on the CPU with integer q8_K dots while the GPU works.
+`-gpu-mem` caps the dense upload in MiB.
+
+Measured on a Ryzen 5 7500F + RTX 4060 with the unsloth UD-IQ2_XXS file (23.4 GB):
+
+| Mode | Decode |
+|---|---|
+| CPU only | ~3 tok/s |
+| `-gpu` (dense weights only, before the expert cache) | ~6–7.5 tok/s |
+| `-gpu` with expert cache (98 slots × 40 layers) | ~30 tok/s over 192 tokens, ~36 tok/s once the cache is warm |
+
+Correctness: `qwen4/model_test.go` replays greedy runs recorded from llama.cpp b13171
+(`qwen4/testdata/oracle.json`, made with `scripts/qwen4_oracle.py`) and checks every next token and its
+log-probability, on the CPU and (with `QWEN4_GPU=6000`) on the GPU:
+
+```bash
+QWEN4_MODEL=/path/to/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf go test ./qwen4 -run TestMatchesLlamaCpp -v
+QWEN4_GPU=6000 QWEN4_SPEED=1 go test ./qwen4 -run 'TestMatchesLlamaCpp|TestDecodeSpeed' -v
+```
+
+Not implemented yet: the QSA sparse indexer (it selects every token below 2,048 tokens of context, so
+results are exact up to there) and MTP speculative decoding.
+
 ## Performance Notes
 
 - **Generation Speed**: about 11-16 tokens/second greedy decoding on a Ryzen 5 7500F

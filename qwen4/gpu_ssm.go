@@ -1,0 +1,190 @@
+package qwen4
+
+import (
+	"fmt"
+	"math"
+	"runtime"
+
+	"aqlm-inference/cuda"
+)
+
+// ssmBackend is implemented by backends that can run a whole Gated DeltaNet layer on their
+// own device, keeping its recurrent and conv state there.
+type ssmBackend interface {
+	// LinearAttn computes the layer's output into out and returns true, or returns false,
+	// doing nothing, when it cannot run this layer.
+	LinearAttn(s *State, il int, lw *layerWeights, x, out []float32) bool
+}
+
+// gpuSSMWeights are a linear-attention layer's small float tensors on the device.
+type gpuSSMWeights struct {
+	conv, dt, a, norm *cuda.Buffer
+}
+
+// gpuSSMState is one sequence's linear-attention state on the device, per layer.
+type gpuSSMState struct {
+	st, hist []*cuda.Buffer
+}
+
+// gpuSSM holds the kernels and scratch buffers shared by all linear-attention layers.
+type gpuSSM struct {
+	conv, delta *cuda.Function
+	w           map[*layerWeights]*gpuSSMWeights
+	states      map[*State]*gpuSSMState
+	qkvz, ba    *cuda.Buffer
+	co, o       *cuda.Buffer
+}
+
+// enableSSM uploads the per-layer linear-attention tensors of the layers whose three matrices
+// are on the device.
+func (g *GPUBackend) enableSSM(m *Model) error {
+	c := m.Config
+	if c.SSMState != cuda.SSMHead {
+		return nil
+	}
+	mod, err := g.Dev.LoadPTX(cuda.SSMPTX)
+	if err != nil {
+		return err
+	}
+	s := &gpuSSM{w: map[*layerWeights]*gpuSSMWeights{}, states: map[*State]*gpuSSMState{}}
+	if s.conv, err = mod.Function("ssm_conv"); err != nil {
+		return err
+	}
+	if s.delta, err = mod.Function("ssm_delta"); err != nil {
+		return err
+	}
+	up := func(v []float32) *cuda.Buffer {
+		if err != nil {
+			return nil
+		}
+		var b *cuda.Buffer
+		if b, err = g.Dev.Alloc(4 * len(v)); err == nil {
+			err = cuda.Upload(g.Dev, b, 0, v)
+		}
+		return b
+	}
+	for il := range m.w.layers {
+		lw := &m.w.layers[il]
+		if !c.Recurrent[il] || g.mats[lw.wqkvz] == nil || g.mats[lw.wBetaAlph] == nil || g.mats[lw.ssmOut] == nil {
+			continue
+		}
+		s.w[lw] = &gpuSSMWeights{conv: up(lw.ssmConv), dt: up(lw.ssmDt), a: up(lw.ssmA), norm: up(lw.ssmNorm)}
+	}
+	if len(s.w) == 0 {
+		return err
+	}
+	valDim := c.SSMState * c.SSMDtRank
+	convCh := 2*c.SSMState*c.SSMGroups + valDim
+	s.qkvz = up(make([]float32, convCh+valDim))
+	s.ba = up(make([]float32, 2*c.SSMDtRank))
+	s.co = up(make([]float32, convCh))
+	s.o = up(make([]float32, valDim))
+	if err != nil {
+		return err
+	}
+	g.ssm = s
+	return nil
+}
+
+// ssmState returns the device copy of s's linear-attention state, creating it from the host
+// state the first time. From then on the device copy is the live one.
+func (g *GPUBackend) ssmState(m *Model, s *State) (*gpuSSMState, error) {
+	if ds := g.ssm.states[s]; ds != nil {
+		return ds, nil
+	}
+	c := m.Config
+	ds := &gpuSSMState{st: make([]*cuda.Buffer, c.NLayer), hist: make([]*cuda.Buffer, c.NLayer)}
+	var err error
+	for il := range m.w.layers {
+		if g.ssm.w[&m.w.layers[il]] == nil {
+			continue
+		}
+		for _, p := range []struct {
+			dst **cuda.Buffer
+			src []float32
+		}{{&ds.st[il], s.ssm[il]}, {&ds.hist[il], s.conv[il]}} {
+			if err == nil {
+				if *p.dst, err = g.Dev.Alloc(4 * len(p.src)); err == nil {
+					err = cuda.Upload(g.Dev, *p.dst, 0, p.src)
+				}
+			}
+		}
+	}
+	if err != nil {
+		freeSSMState(g.Dev, ds)
+		return nil, err
+	}
+	g.ssm.states[s] = ds
+	dev := g.Dev
+	runtime.AddCleanup(s, func(ds *gpuSSMState) { freeSSMState(dev, ds) }, ds)
+	return ds, nil
+}
+
+func freeSSMState(dev *cuda.Device, ds *gpuSSMState) {
+	for _, l := range [][]*cuda.Buffer{ds.st, ds.hist} {
+		for _, b := range l {
+			if b != nil {
+				dev.Free(b)
+			}
+		}
+	}
+}
+
+// LinearAttn implements ssmBackend: projections, conv, delta-rule update, gated norm and the
+// output projection all run on the device, with one host round trip.
+func (g *GPUBackend) LinearAttn(s *State, il int, lw *layerWeights, x, out []float32) bool {
+	if g.ssm == nil || g.model == nil {
+		return false
+	}
+	sw := g.ssm.w[lw]
+	if sw == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	m := g.model
+	ds, err := g.ssmState(m, s)
+	if err != nil {
+		panic(fmt.Sprintf("qwen4: GPU ssm state: %v", err))
+	}
+	c := m.Config
+	S, nK, nV := c.SSMState, c.SSMGroups, c.SSMDtRank
+	valDim := S * nV
+	convCh := 2*S*nK + valDim
+	blk := [3]uint32{256, 1, 1}
+	q8 := func(mt *Mat, xp, yp uintptr) {
+		if err == nil {
+			gm := g.mats[mt]
+			err = g.fn.LaunchLocked([3]uint32{uint32((mt.Rows + 7) / 8), 1, 1}, blk, 0, gm.q.Ptr, gm.s.Ptr, xp, yp, mt.Rows, mt.Cols)
+		}
+	}
+	copy(g.xh.F32(), x[:lw.wqkvz.Cols])
+	ss := g.ssm
+	err = g.Dev.Run(func() error {
+		err = cuda.CopyHtoDLocked(g.xbuf, 0, g.xh, 0, 4*lw.wqkvz.Cols)
+		q8(lw.wqkvz, g.xbuf.Ptr, ss.qkvz.Ptr)
+		q8(lw.wBetaAlph, g.xbuf.Ptr, ss.ba.Ptr)
+		if err == nil {
+			err = ss.conv.LaunchLocked([3]uint32{uint32((convCh + 255) / 256), 1, 1}, blk, 0,
+				ss.qkvz.Ptr, ds.hist[il].Ptr, sw.conv.Ptr, ss.co.Ptr, uint32(convCh))
+		}
+		if err == nil {
+			err = ss.delta.LaunchLocked([3]uint32{uint32(nV), 1, 1}, [3]uint32{512, 1, 1}, 0,
+				ss.co.Ptr, ss.qkvz.Ptr+uintptr(4*convCh), ss.ba.Ptr, ds.st[il].Ptr, sw.dt.Ptr, sw.a.Ptr, sw.norm.Ptr, ss.o.Ptr,
+				uint32(nK), uint32(nV), c.Eps, float32(1/math.Sqrt(float64(S))))
+		}
+		q8(lw.ssmOut, ss.o.Ptr, g.ybuf.Ptr)
+		if err == nil {
+			err = cuda.CopyDtoHLocked(g.yh, 0, g.ybuf, 0, 4*lw.ssmOut.Rows)
+		}
+		if err == nil {
+			err = cuda.SyncLocked()
+		}
+		return err
+	})
+	if err != nil {
+		panic(fmt.Sprintf("qwen4: GPU linear attention layer %d: %v", il, err))
+	}
+	copy(out[:lw.ssmOut.Rows], g.yh.F32())
+	return true
+}

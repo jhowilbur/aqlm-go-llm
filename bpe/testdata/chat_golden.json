@@ -1,0 +1,6 @@
+{
+ "user_thinking_on": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nOlá! Qual é a capital da França?<|im_end|>\n<|im_start|>assistant\n<think>",
+ "user_thinking_off": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nOlá! Qual é a capital da França?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+ "system_user": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nWrite a haiku about Go's garbage collector.<|im_end|>\n<|im_start|>assistant\n<think>",
+ "two_turns": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nTu es un assistant utile.<|im_end|>\n<|im_start|>user\nCombien font 12 × 7 ?<|im_end|>\n<|im_start|>assistant\n<think>Multiplication simple : 12 × 7 = 84.</think>12 × 7 = 84.<|im_end|>\n<|im_start|>user\nEt 84 ÷ 4 ?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+}
