@@ -11,6 +11,8 @@ type Transformer struct {
 	Layers     []*LlamaLayer
 	Embeddings []float32
 	NormWeight []float32
+
+	lut []float32 // reused lookup-table scratch for the AQLM matmuls
 }
 
 type LlamaLayer struct {
@@ -54,7 +56,10 @@ func (t *Transformer) Forward(token int, pos int) []float32 {
 	// If input dim is larger (intermediate layer), adjust.
 	// Intermediate ~8192 -> 1024 blocks -> 524k floats.
 	// Safe upper bound: 1024 * 2 * 256 = 524288
-	lut := make([]float32, 1024*2*256)
+	if t.lut == nil {
+		t.lut = make([]float32, 1024*2*256)
+	}
+	lut := t.lut
 
 	// 2. Layers
 	for _, l := range t.Layers {
@@ -78,9 +83,13 @@ func (t *Transformer) Forward(token int, pos int) []float32 {
 		v := make([]float32, NumKVHeads*HeadDim) // 512
 
 		// Use ParallelMatVecBuffered
-		l.AttentionQ.ParallelMatVecBuffered(normalized, q, lut)
-		l.AttentionK.ParallelMatVecBuffered(normalized, k, lut)
-		l.AttentionV.ParallelMatVecBuffered(normalized, v, lut)
+		// Q, K and V share one parallel phase.
+		t.lut = MultiMatVec([]MatVecJob{
+			{l.AttentionQ, normalized, q},
+			{l.AttentionK, normalized, k},
+			{l.AttentionV, normalized, v},
+		}, t.lut)
+		lut = t.lut
 
 		// RoPE
 		// Apply RoPE to Q
@@ -162,8 +171,12 @@ func (t *Transformer) Forward(token int, pos int) []float32 {
 		gate := make([]float32, intermediateDim)
 		up := make([]float32, intermediateDim)
 
-		l.MLPGate.ParallelMatVecBuffered(normalized, gate, lut)
-		l.MLPUp.ParallelMatVecBuffered(normalized, up, lut)
+		// Gate and Up share one parallel phase.
+		t.lut = MultiMatVec([]MatVecJob{
+			{l.MLPGate, normalized, gate},
+			{l.MLPUp, normalized, up},
+		}, t.lut)
+		lut = t.lut
 
 		// Act (SiLU) and Multiply
 		for j := range gate {

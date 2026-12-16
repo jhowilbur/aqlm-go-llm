@@ -18,6 +18,9 @@ type Layer struct {
 	Codebooks    []float32 // Flattened [2 * 256 * 8]
 	Scales       []float32 // [2048]
 	Codes        []uint8   // Quantized indices
+
+	cbOnce sync.Once // guards cbT
+	cbT    []float32 // codebooks transposed to [M][VectorLength][Entries]
 }
 
 func LoadAQLM(st safetensors.SafeTensors, prefix string) (*Layer, error) {
