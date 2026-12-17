@@ -24,7 +24,7 @@ const AttnPTX = ".version 8.0\n.target sm_80\n.address_size 64\n\n" + `.visible 
   .reg .f32 x0, x1, x2, x3, x4, x5, x6, x7, y0, y1, y2, y3, y4, y5, y6, y7;
   .reg .f32 d, tmp, m, s, e, acc, scale, inv, gt, one, l2e;
   .shared .align 16 .f32 qsh[256];
-  .shared .align 4 .f32 red[8];
+  .shared .align 16 .f32 red[8];
 
   ld.param.u64 q, [p_q];
   ld.param.u64 k, [p_k];
