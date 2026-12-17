@@ -45,6 +45,7 @@ type GPUBackend struct {
 	ExpertSlots  int              // cache slots per layer (of NExpert experts)
 	Swaps        int              // experts copied into the caches so far
 	Hits, Misses int              // routed-expert lookups served by the GPU caches / by the CPU
+	Shrinks      int              // times makeRoom shrank the expert caches
 
 	bat *gpuBatch // scratch of the batched ops (gpu_batch.go)
 }
@@ -54,6 +55,7 @@ var MaxExpertSlots int
 
 type gpuExperts struct {
 	stage          *cuda.HostBuffer // staging for the misses when bigger than GPUBackend.stage holds
+	trunk          bool             // a trunk layer's cache, which makeRoom may shrink
 	gate, up, down *cuda.Buffer     // cache slots, each holding one expert's GGUF bytes
 	gt, ut, dt     cuda.IQType
 	gs, us, ds     uint64  // bytes per expert
@@ -323,7 +325,7 @@ func (g *GPUBackend) enableExperts(m *Model, reserveMiB int) error {
 		dt, _ := iqType(lw.downExps.Type)
 		ge := &gpuExperts{gt: gt, ut: ut, dt: dt,
 			gs: uint64(lw.gateExps.perExpt), us: uint64(lw.upExps.perExpt), ds: uint64(lw.downExps.perExpt),
-			slotOf: make([]int16, c.NExpert), expOf: make([]int16, slots), stats: newExpStats(c.NExpert)}
+			slotOf: make([]int16, c.NExpert), expOf: make([]int16, slots), stats: newExpStats(c.NExpert), trunk: true}
 		for i := range ge.slotOf {
 			ge.slotOf[i] = -1
 		}
@@ -342,6 +344,55 @@ func (g *GPUBackend) enableExperts(m *Model, reserveMiB int) error {
 	g.ExpertSlots = slots
 	g.ExpertLayers = len(layers)
 	return nil
+}
+
+// makeRoom frees at least need bytes of device memory (plus some slack, so it rarely runs twice)
+// by shrinking the trunk's expert caches. The caches start empty again and refill on demand, so
+// only some speed is lost. It reports whether it freed anything.
+func (g *GPUBackend) makeRoom(need int64) bool {
+	var per int64
+	var layers []*gpuExperts
+	for _, ge := range g.iq {
+		if ge.trunk {
+			layers = append(layers, ge)
+			per += int64(ge.gs + ge.us + ge.ds)
+		}
+	}
+	if per == 0 || g.model == nil {
+		return false
+	}
+	drop := int((need + 256<<20 + per - 1) / per)
+	slots := g.ExpertSlots - drop
+	if slots < g.model.Config.NExpertUsed {
+		return false
+	}
+	for _, ge := range layers {
+		g.Dev.Free(ge.gate)
+		g.Dev.Free(ge.up)
+		g.Dev.Free(ge.down)
+	}
+	for _, ge := range layers {
+		var err error
+		if ge.gate, err = g.Dev.Alloc(slots * int(ge.gs)); err == nil {
+			if ge.up, err = g.Dev.Alloc(slots * int(ge.us)); err == nil {
+				ge.down, err = g.Dev.Alloc(slots * int(ge.ds))
+			}
+		}
+		if err != nil {
+			panic(fmt.Sprintf("qwen4: shrinking the expert caches: %v", err))
+		}
+		for i := range ge.slotOf {
+			ge.slotOf[i] = -1
+		}
+		ge.expOf = ge.expOf[:slots]
+		for i := range ge.expOf {
+			ge.expOf[i] = -1
+		}
+	}
+	g.Bytes -= int64(drop) * per
+	g.ExpertSlots = slots
+	g.Shrinks++
+	return true
 }
 
 type gpuMat struct {

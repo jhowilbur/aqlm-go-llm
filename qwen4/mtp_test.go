@@ -32,20 +32,8 @@ func TestMTPAcceptance(t *testing.T) {
 	if mtpPath == "" {
 		t.Skip("set QWEN4_MTP to the MTP GGUF")
 	}
-	m, err := Load(modelPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	maybeGPU(t, m)
-	x, err := m.LoadMTP(mtpPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if g, ok := m.Backend.(*GPUBackend); ok {
-		if err := g.UploadMTP(x); err != nil {
-			t.Fatal(err)
-		}
-	}
+	m := testModel(t, modelPath(t))
+	x := testMTP(t, m, mtpPath)
 	tk := testTokenizer(t, m)
 	n := 64
 	if v, err := strconv.Atoi(os.Getenv("QWEN4_N")); err == nil {
@@ -105,26 +93,8 @@ func TestSpeculative(t *testing.T) {
 	if mtpPath == "" {
 		t.Skip("set QWEN4_MTP to the MTP GGUF")
 	}
-	m, err := Load(modelPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	maybeGPU(t, m)
-	x, err := m.LoadMTP(mtpPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if v, err := strconv.Atoi(os.Getenv("QWEN4_MTP_SLOTS")); err == nil {
-		MTPExpertSlots = v
-	}
-	if v, err := strconv.Atoi(os.Getenv("QWEN4_DRAFT_VOCAB")); err == nil {
-		DraftVocab = v
-	}
-	if g, ok := m.Backend.(*GPUBackend); ok {
-		if err := g.UploadMTP(x); err != nil {
-			t.Fatal(err)
-		}
-	}
+	m := testModel(t, modelPath(t))
+	x := testMTP(t, m, mtpPath)
 	tk := testTokenizer(t, m)
 	n := 96
 	if v, err := strconv.Atoi(os.Getenv("QWEN4_N")); err == nil {

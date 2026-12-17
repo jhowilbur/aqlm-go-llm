@@ -58,7 +58,7 @@ func (g *GPUBackend) batch() *gpuBatch {
 			return nil
 		}
 		var b *cuda.Buffer
-		b, err = g.Dev.Alloc(4 * n)
+		b, err = g.alloc(4 * n)
 		return b
 	}
 	host := func(n int) *cuda.HostBuffer {

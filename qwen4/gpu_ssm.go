@@ -124,7 +124,7 @@ func (g *GPUBackend) ssmState(m *Model, s *State) (*gpuSSMState, error) {
 }
 
 // alloc allocates device memory; when the device is full it first lets the garbage collector
-// free the device state of States no longer in use, then tries once more.
+// free the device state of States no longer in use, then shrinks the expert caches.
 func (g *GPUBackend) alloc(n int) (*cuda.Buffer, error) {
 	b, err := g.Dev.Alloc(n)
 	if err == nil {
@@ -132,6 +132,9 @@ func (g *GPUBackend) alloc(n int) (*cuda.Buffer, error) {
 	}
 	runtime.GC()
 	time.Sleep(50 * time.Millisecond) // cleanups run in their own goroutine
+	if b, err = g.Dev.Alloc(n); err == nil || !g.makeRoom(int64(n)) {
+		return b, err
+	}
 	return g.Dev.Alloc(n)
 }
 

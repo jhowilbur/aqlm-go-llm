@@ -203,6 +203,9 @@ func (g *GPUBackend) UploadMTP(x *MTP) error {
 			continue
 		}
 		gm, err := uploadQ8(g.Dev, mat)
+		if err != nil && g.makeRoom(int64(mat.Rows*mat.Cols)*5/4) {
+			gm, err = uploadQ8(g.Dev, mat)
+		}
 		if err != nil {
 			return fmt.Errorf("upload %s: %w", mat.Name, err)
 		}
@@ -216,7 +219,7 @@ func (g *GPUBackend) UploadMTP(x *MTP) error {
 		return err
 	}
 	if r := x.lw.gateInp; r != nil && r.Type == quant.F32 && g.mats[r] == nil {
-		b, err := g.Dev.Alloc(len(r.Data))
+		b, err := g.alloc(len(r.Data))
 		if err != nil {
 			return err
 		}
