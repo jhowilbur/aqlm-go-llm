@@ -115,15 +115,22 @@ func (m *Model) fullAttn(s *State, il int, lw *layerWeights, x, out []float32) {
 	s.k[il] = append(s.k[il], kNew...)
 	s.v[il] = append(s.v[il], vNew...)
 
-	nPos := pos + 1
+	o := sc.attnOut[:c.NHead*D]
+	m.attend(sc.q, s.k[il], s.v[il], pos+1, o)
+	m.Backend.MatVec(lw.wo, o, out)
+}
+
+// attend computes the gated attention output o of the queries q (with their gates) over the
+// first nPos cached keys and values.
+func (m *Model) attend(q, keys, vals []float32, nPos int, o []float32) {
+	c := m.Config
+	D := c.HeadDim
 	kvStride := c.NHeadKV * D
 	group := c.NHead / c.NHeadKV
 	scale := float32(1 / math.Sqrt(float64(D)))
-	o := sc.attnOut[:c.NHead*D]
-	keys, vals := s.k[il], s.v[il]
 	parallelHeads(c.NHead, func(h int) {
 		kvh := h / group
-		qh := sc.q[h*2*D : h*2*D+D]
+		qh := q[h*2*D : h*2*D+D]
 		scores := make([]float32, nPos)
 		maxS := float32(math.Inf(-1))
 		for t := 0; t < nPos; t++ {
@@ -147,12 +154,11 @@ func (m *Model) fullAttn(s *State, il int, lw *layerWeights, x, out []float32) {
 		for t := 0; t < nPos; t++ {
 			axpy(scores[t]*inv, vals[t*kvStride+kvh*D:t*kvStride+(kvh+1)*D], oh)
 		}
-		gate := sc.q[h*2*D+D : (h+1)*2*D]
+		gate := q[h*2*D+D : (h+1)*2*D]
 		for i := range oh {
 			oh[i] *= sigmoid(gate[i])
 		}
 	})
-	m.Backend.MatVec(lw.wo, o, out)
 }
 
 // rope rotates the first nDims values of x in NEOX pairs (i, i+nDims/2).
@@ -351,20 +357,22 @@ func parallelFor(n, minChunk int, fn func(lo, hi int)) {
 // ple adds the hashed n-gram embeddings of layer PLELayer to the residual (qwen4exp build_ple).
 // pleGather looks up this token's hashed n-gram embedding rows into sc.pleEmb. The table is
 // large and mostly cold, so Forward starts it in the background at the start of the token.
-func (m *Model) pleGather(s *State) {
+func (m *Model) pleGather(s *State) { m.pleGatherInto(s.tokens, s.scratch.pleEmb) }
+
+// pleGatherInto looks up the rows of the last token of tokens into emb.
+func (m *Model) pleGatherInto(tokens []int, emb []float32) {
 	c := m.Config
-	sc := s.scratch
 
 	// n-gram context: the token, then its predecessors; a missing or EOS predecessor cuts the window
 	ctx := make([]uint64, c.PLENgram)
 	rows := make([]int, (c.PLENgram-1)*c.PLEPerGram)
-	cur := len(s.tokens) - 1
-	ctx[0] = uint64(s.tokens[cur])
+	cur := len(tokens) - 1
+	ctx[0] = uint64(tokens[cur])
 	cut := false
 	for k := 1; k < c.PLENgram; k++ {
 		t := -1
 		if !cut && cur-k >= 0 {
-			t = s.tokens[cur-k]
+			t = tokens[cur-k]
 		}
 		cut = cut || t < 0 || t == c.PLEEOS
 		if cut {
@@ -390,30 +398,37 @@ func (m *Model) pleGather(s *State) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			quant.DequantRow(m.w.pleTable.Type, m.w.pleTable.Row(row), sc.pleEmb[h*c.PLEHeadDim:(h+1)*c.PLEHeadDim])
+			quant.DequantRow(m.w.pleTable.Type, m.w.pleTable.Row(row), emb[h*c.PLEHeadDim:(h+1)*c.PLEHeadDim])
 		}()
 	}
 	wg.Wait()
 }
 
 func (m *Model) ple(s *State, lw *layerWeights) {
-	c := m.Config
 	sc := s.scratch
-	n := c.NEmbd
-	hc := c.HC
-	hcDim := hc * n
 	sc.pleWG.Wait()
 
 	dbg("ple_embd", -1, sc.pleEmb)
 	m.Backend.MatVec(lw.pleKey, sc.pleEmb, sc.pleKey)
 	m.Backend.MatVec(lw.pleValue, sc.pleEmb, sc.pleVal)
-	groupedRMSNorm(sc.pleKey, lw.pleNormKey, sc.pleKey, n, c.Eps)
+	m.pleApply(s, lw, sc.res, sc.pleKey, sc.pleVal)
+}
+
+// pleApply adds one token's PLE output to res, given its key and value projections (key is
+// normalized in place), and pushes the token into s's PLE conv history.
+func (m *Model) pleApply(s *State, lw *layerWeights, res, key, val []float32) {
+	c := m.Config
+	sc := s.scratch
+	n := c.NEmbd
+	hc := c.HC
+	hcDim := hc * n
+	groupedRMSNorm(key, lw.pleNormKey, key, n, c.Eps)
 	query := sc.xn[:hcDim]
-	groupedRMSNorm(sc.res, lw.pleNormQuery, query, n, c.Eps)
+	groupedRMSNorm(res, lw.pleNormQuery, query, n, c.Eps)
 
 	gated := sc.pleGated
 	for h := 0; h < hc; h++ {
-		sv := dot(sc.pleKey[h*n:(h+1)*n], query[h*n:(h+1)*n]) / float32(math.Sqrt(float64(n)))
+		sv := dot(key[h*n:(h+1)*n], query[h*n:(h+1)*n]) / float32(math.Sqrt(float64(n)))
 		mag := float32(math.Sqrt(math.Max(math.Abs(float64(sv)), 1e-6)))
 		if sv < 0 {
 			mag = -mag
@@ -422,7 +437,7 @@ func (m *Model) ple(s *State, lw *layerWeights) {
 		}
 		gate := sigmoid(mag)
 		for i := 0; i < n; i++ {
-			gated[h*n+i] = sc.pleVal[i] * gate
+			gated[h*n+i] = val[i] * gate
 		}
 	}
 
@@ -439,7 +454,7 @@ func (m *Model) ple(s *State, lw *layerWeights) {
 		for k := 0; k < K-1; k++ {
 			acc += wk[k] * hist[k*dil][ch]
 		}
-		sc.res[ch] += gated[ch] + silu(acc)
+		res[ch] += gated[ch] + silu(acc)
 	}
 	// shift the history and append this token's normalized input
 	first := hist[0]

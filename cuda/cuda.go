@@ -37,6 +37,7 @@ var (
 	cuMemcpyHtoDAsync        func(dst uintptr, src unsafe.Pointer, n uintptr, stream uintptr) result
 	cuMemcpyDtoHAsync        func(dst unsafe.Pointer, src uintptr, n uintptr, stream uintptr) result
 	cuStreamSynchronize      func(stream uintptr) result
+	cuMemcpyDtoDAsync        func(dst, src uintptr, n uintptr, stream uintptr) result
 	loadOnce                 sync.Once
 	loadErr                  error
 )
@@ -81,6 +82,7 @@ func load() error {
 		reg(&cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2")
 		reg(&cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2")
 		reg(&cuStreamSynchronize, "cuStreamSynchronize")
+		reg(&cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2")
 	})
 	return loadErr
 }
@@ -244,6 +246,9 @@ func (d *Device) AllocHost(n int) (*HostBuffer, error) {
 // F32 views the buffer as float32s.
 func (h *HostBuffer) F32() []float32 { return unsafe.Slice((*float32)(h.Ptr), h.Size/4) }
 
+// Bytes views the buffer as bytes.
+func (h *HostBuffer) Bytes() []byte { return unsafe.Slice((*byte)(h.Ptr), h.Size) }
+
 // Run calls fn with the device locked and its context current on this OS thread. Inside fn,
 // use only the *Locked functions, which queue work on the default stream without locking.
 func (d *Device) Run(fn func() error) error { return d.do(fn) }
@@ -262,6 +267,11 @@ func CopyDtoHLocked(h *HostBuffer, hoff int, b *Buffer, off, n int) error {
 		return errors.New("cuda: async download out of range")
 	}
 	return check("cuMemcpyDtoHAsync", cuMemcpyDtoHAsync(unsafe.Add(h.Ptr, hoff), b.Ptr+uintptr(off), uintptr(n), 0))
+}
+
+// CopyDtoDLocked queues a device-to-device copy of n bytes on the default stream.
+func CopyDtoDLocked(dst *Buffer, doff int, src *Buffer, soff, n int) error {
+	return check("cuMemcpyDtoDAsync", cuMemcpyDtoDAsync(dst.Ptr+uintptr(doff), src.Ptr+uintptr(soff), uintptr(n), 0))
 }
 
 // SyncLocked waits for the default stream.

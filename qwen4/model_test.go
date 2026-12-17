@@ -75,12 +75,7 @@ func TestMatchesLlamaCpp(t *testing.T) {
 	if err := json.Unmarshal(raw, &cases); err != nil {
 		t.Fatal(err)
 	}
-	m, err := Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
-	maybeGPU(t, m)
+	m := testModel(t, path)
 
 	maxSteps := 8
 	for _, c := range cases {

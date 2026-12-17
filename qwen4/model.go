@@ -82,8 +82,18 @@ type State struct {
 	ssm     [][]float32 // per layer: [DtRank][S][S], stored as M[j][i] = S[i][j]
 	conv    [][]float32 // per layer: [kernel-1][channels], oldest first
 	pleHist [][]float32 // [(kernel-1)*ngram][hcDim], oldest first
-	scratch *scratch
+	h       []float32   // the residual streams after the last layer of the last token (the MTP block's input)
+
+	ckpts       []*checkpoint // the state after each token of the last Verify batch but its last
+	vLogits, vH [][]float32
+	vN          int
+	bsc         *batchScratch
+	gpuSSM      *gpuSSMState // the device copy of the linear-attention state (GPUBackend)
+	scratch     *scratch
 }
+
+// H is the trunk's residual after the last layer of the last token: the MTP block's h input.
+func (s *State) H() []float32 { return s.h }
 
 // NewState allocates an empty cache.
 func (m *Model) NewState() *State {
@@ -272,6 +282,11 @@ func (m *Model) Forward(s *State, token int) []float32 {
 			tick(&tm.FFN, &last)
 		}
 	}
+
+	if s.h == nil {
+		s.h = make([]float32, len(sc.res))
+	}
+	copy(s.h, sc.res)
 
 	// the final mixer is the output norm
 	m.hcMixNoInject(sc, sc.res, w.hcHeadNorm, w.hcHeadDown, w.hcHeadUp, sc.cur)

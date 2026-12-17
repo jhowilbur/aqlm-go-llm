@@ -10,11 +10,7 @@ func TestHCMixParts(t *testing.T) {
 	if os.Getenv("QWEN4_SPEED") == "" {
 		t.Skip("set QWEN4_SPEED=1")
 	}
-	m, err := Load(modelPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	maybeGPU(t, m)
+	m := testModel(t, modelPath(t))
 	c := m.Config
 	s := m.NewState()
 	m.Forward(s, 760)
