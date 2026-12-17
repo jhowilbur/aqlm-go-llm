@@ -31,8 +31,8 @@ type GPUBackend struct {
 
 	// routed experts kept in their GGUF format, per layer
 	iq           map[*layerWeights]*gpuExperts
-	iqFn         [4]*cuda.Function
-	iqTab        [4]*cuda.Buffer
+	iqFn         [5]*cuda.Function // by cuda.IQType
+	iqTab        [5]*cuda.Buffer
 	sgn          *cuda.Buffer
 	siluFn       *cuda.Function
 	gbuf         *cuda.Buffer // [slots][nff] gate outputs, then activations
@@ -53,7 +53,8 @@ type GPUBackend struct {
 var MaxExpertSlots int
 
 type gpuExperts struct {
-	gate, up, down *cuda.Buffer // cache slots, each holding one expert's GGUF bytes
+	stage          *cuda.HostBuffer // staging for the misses when bigger than GPUBackend.stage holds
+	gate, up, down *cuda.Buffer     // cache slots, each holding one expert's GGUF bytes
 	gt, ut, dt     cuda.IQType
 	gs, us, ds     uint64  // bytes per expert
 	slotOf         []int16 // expert -> slot, or -1
@@ -187,13 +188,17 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 		silu(g.shg.Ptr, g.shu.Ptr, nsh)
 		q8(shD, lw.downShexp, g.shg.Ptr, g.dbuf.Ptr+uintptr(8*n*4))
 		if nGPU > nh {
-			stage := g.stage.Bytes()
+			stg := g.stage
+			if ge.stage != nil {
+				stg = ge.stage
+			}
+			stage := stg.Bytes()
 			off := 0
 			up := func(buf *cuda.Buffer, x *Experts, str uint64, e, sl int) {
 				src := x.Data[e*x.perExpt : (e+1)*x.perExpt]
 				copy(stage[off:], src)
 				if err == nil {
-					err = cuda.CopyHtoDLocked(buf, sl*int(str), g.stage, off, len(src))
+					err = cuda.CopyHtoDLocked(buf, sl*int(str), stg, off, len(src))
 				}
 				off += len(src)
 			}
@@ -234,7 +239,7 @@ func (g *GPUBackend) enableExperts(m *Model, reserveMiB int) error {
 	if err != nil {
 		return err
 	}
-	for t := cuda.IQ2XXS; t <= cuda.IQ3XXS; t++ {
+	for t := cuda.IQ2XXS; t <= cuda.Q80; t++ {
 		if g.iqFn[t], err = mod.Function(cuda.IQKernelName(t)); err != nil {
 			return err
 		}
@@ -251,6 +256,7 @@ func (g *GPUBackend) enableExperts(m *Model, reserveMiB int) error {
 			return err
 		}
 	}
+	g.iqTab[cuda.Q80] = g.iqTab[0] // unused by mv_q8_0
 	if g.sgn, err = dev.Alloc(128); err != nil {
 		return err
 	}

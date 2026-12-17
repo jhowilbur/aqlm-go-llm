@@ -29,7 +29,14 @@ type MTP struct {
 	headNorm []float32
 	headDown *Mat
 	headUp   *Mat
+	head     *Mat // the drafts' output head: the trunk's, cut to its first DraftVocab rows
 }
+
+// DraftVocab is how many of the vocabulary's first (most frequent) tokens a draft can be: the
+// draft head scores only those, which costs a fraction of the full head. 0: the whole vocabulary.
+// It changes only how often drafts are accepted, never the output. Measured on 3 prompts, 32768
+// halved the draft time but lowered acceptance (2.53 to 2.37 tokens per verification): a net loss.
+var DraftVocab = 0
 
 // MTPState is the MTP block's own attention cache. Entry p holds the keys and values of the pair
 // (h of p-1, token p).
@@ -181,10 +188,11 @@ func (m *Model) MTPStep(x *MTP, ms *MTPState, h []float32, token, pos int, wantL
 		return nil
 	}
 	m.hcMixNoInject(sc, sc.res, x.headNorm, x.headDown, x.headUp, sc.cur)
-	if sc.logits == nil {
-		sc.logits = make([]float32, w.output.Rows)
+	head := x.draftHead(w.output)
+	if len(sc.logits) != head.Rows {
+		sc.logits = make([]float32, head.Rows)
 	}
-	m.Backend.MatVec(w.output, sc.cur, sc.logits)
+	m.Backend.MatVec(head, sc.cur, sc.logits)
 	return sc.logits
 }
 
@@ -201,6 +209,12 @@ func (g *GPUBackend) UploadMTP(x *MTP) error {
 		g.mats[mat] = gm
 		g.Bytes += int64(mat.Rows*mat.Cols) + int64(mat.Rows*mat.Cols/cuda.Q8Block*4)
 	}
+	if out := g.model.w.output; g.mats[out] != nil {
+		g.mats[x.draftHead(out)] = g.mats[out] // its rows are a prefix of the full head's
+	}
+	if err := g.mtpExperts(x); err != nil {
+		return err
+	}
 	if r := x.lw.gateInp; r != nil && r.Type == quant.F32 && g.mats[r] == nil {
 		b, err := g.Dev.Alloc(len(r.Data))
 		if err != nil {
@@ -213,4 +227,65 @@ func (g *GPUBackend) UploadMTP(x *MTP) error {
 		g.Bytes += int64(len(r.Data))
 	}
 	return nil
+}
+
+// MTPExpertSlots is the size of the MTP block's expert cache on the GPU (0: none, the experts stay
+// on the CPU).
+var MTPExpertSlots = 64
+
+// mtpExperts gives the MTP block's Q8_0 experts a cache on the GPU, run by the trunk's MoE path.
+func (g *GPUBackend) mtpExperts(x *MTP) error {
+	lw := &x.lw
+	if MTPExpertSlots <= 0 || g.siluFn == nil || g.iq == nil || g.iq[lw] != nil {
+		return nil
+	}
+	if lw.gateExps.Type != quant.Q8_0 || lw.upExps.Type != quant.Q8_0 || lw.downExps.Type != quant.Q8_0 {
+		return nil
+	}
+	if g.mats[lw.gateShexp] == nil || g.mats[lw.upShexp] == nil || g.mats[lw.downShexp] == nil {
+		return nil
+	}
+	c := g.model.Config
+	slots := min(MTPExpertSlots, c.NExpert)
+	ge := &gpuExperts{gt: cuda.Q80, ut: cuda.Q80, dt: cuda.Q80,
+		gs: uint64(lw.gateExps.perExpt), us: uint64(lw.upExps.perExpt), ds: uint64(lw.downExps.perExpt),
+		slotOf: make([]int16, c.NExpert), expOf: make([]int16, slots), stats: newExpStats(c.NExpert)}
+	for i := range ge.slotOf {
+		ge.slotOf[i] = -1
+	}
+	for i := range ge.expOf {
+		ge.expOf[i] = -1
+	}
+	per := lw.gateExps.perExpt + lw.upExps.perExpt + lw.downExps.perExpt
+	var err error
+	if ge.gate, err = g.alloc(slots * lw.gateExps.perExpt); err != nil {
+		return err
+	}
+	if ge.up, err = g.alloc(slots * lw.upExps.perExpt); err != nil {
+		return err
+	}
+	if ge.down, err = g.alloc(slots * lw.downExps.perExpt); err != nil {
+		return err
+	}
+	if ge.stage, err = g.Dev.AllocHost(8 * per); err != nil {
+		return err
+	}
+	g.iq[lw] = ge
+	g.Bytes += int64(slots) * int64(per)
+	return nil
+}
+
+// draftHead returns the output head the drafts use (see DraftVocab).
+func (x *MTP) draftHead(output *Mat) *Mat {
+	if DraftVocab <= 0 || DraftVocab >= output.Rows {
+		return output
+	}
+	if x.head == nil || x.head.Rows != DraftVocab {
+		h := *output
+		h.Name += " (draft)"
+		h.Rows = DraftVocab
+		h.Data = output.Data[:DraftVocab*quant.RowBytes(output.Type, output.Cols)]
+		x.head = &h
+	}
+	return x.head
 }

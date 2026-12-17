@@ -114,6 +114,12 @@ func TestSpeculative(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if v, err := strconv.Atoi(os.Getenv("QWEN4_MTP_SLOTS")); err == nil {
+		MTPExpertSlots = v
+	}
+	if v, err := strconv.Atoi(os.Getenv("QWEN4_DRAFT_VOCAB")); err == nil {
+		DraftVocab = v
+	}
 	if g, ok := m.Backend.(*GPUBackend); ok {
 		if err := g.UploadMTP(x); err != nil {
 			t.Fatal(err)

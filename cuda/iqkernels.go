@@ -32,15 +32,16 @@ const (
 	IQ2XS
 	IQ2S
 	IQ3XXS
+	Q80 // GGUF Q8_0 (the MTP block's experts); same parameters, tab and sgn unused
 )
 
 // IQKernelName returns the PTX entry name for t.
 func IQKernelName(t IQType) string {
-	return [...]string{"mv_iq2xxs", "mv_iq2xs", "mv_iq2s", "mv_iq3xxs"}[t]
+	return [...]string{"mv_iq2xxs", "mv_iq2xs", "mv_iq2s", "mv_iq3xxs", "mv_q8_0"}[t]
 }
 
 // IQBlockBytes is the size of one 256-weight block of t.
-func IQBlockBytes(t IQType) int { return [...]int{66, 74, 82, 98}[t] }
+func IQBlockBytes(t IQType) int { return [...]int{66, 74, 82, 98, 34}[t] }
 
 // IQKernelsPTX holds all i-quant kernels plus the small helper kernels in one module.
 var IQKernelsPTX = genIQModule()
@@ -51,6 +52,7 @@ func genIQModule() string {
 	for t := IQ2XXS; t <= IQ3XXS; t++ {
 		b.WriteString(genIQKernel(t))
 	}
+	b.WriteString(genQ80Kernel())
 	b.WriteString(siluMulPTX)
 	b.WriteString(wsumPTX)
 	return b.String()
@@ -275,6 +277,96 @@ func genIQKernel(t IQType) string {
 		p.w("fma.rn.f32 acc, sacc, s, acc;")
 	}
 
+	p.w("add.u32 sb, sb, 32;")
+	p.w("bra LOOP;")
+	p.label("REDUCE")
+	for _, off := range []int{16, 8, 4, 2, 1} {
+		p.w("shfl.sync.bfly.b32 o, acc, %d, 31, 0xffffffff;", off)
+		p.w("add.f32 acc, acc, o;")
+	}
+	p.w("setp.ne.u32 pp, lane, 0;")
+	p.w("@pp bra DONE;")
+	p.w("mad.lo.u32 t0, slot, rows, row;")
+	p.w("mul.wide.u32 d1, t0, 4;")
+	p.w("add.s64 d1, y, d1;")
+	p.w("st.global.f32 [d1], acc;")
+	p.label("DONE")
+	p.w("ret;")
+	p.b.WriteString("}\n\n")
+	return p.b.String()
+}
+
+// genQ80Kernel is mv_q8_0: the i-quant kernels' interface over GGUF Q8_0 blocks (an f16 scale and
+// 32 int8 weights, 34 bytes, so only 2-byte aligned). One lane per block.
+func genQ80Kernel() string {
+	p := &ptxw{}
+	p.b.WriteString(".visible .entry mv_q8_0(.param .u64 p_w, .param .u64 p_x, .param .u64 p_y, .param .u64 p_tab, .param .u64 p_sgn," +
+		" .param .u32 p_rows, .param .u32 p_cols, .param .u64 p_estr, .param .u32 p_xstr, .param .u32 p_ids0, .param .u32 p_ids1)\n{\n")
+	p.w(".reg .pred pp, pq;")
+	p.w(".reg .b32 rows, cols, xstr, ids, slot, eid, tid, warp, lane, row, nsb, sb, t0, t1, t2, q0, q1;")
+	p.w(".reg .b16 h;")
+	p.w(".reg .b64 w, x, y, estr, rowp, bp, xp, xbase, d0, d1;")
+	p.w(".reg .f32 acc, sacc, d, wf, xa, xb, xc, xd, o;")
+	p.w("ld.param.u64 w, [p_w];")
+	p.w("ld.param.u64 x, [p_x];")
+	p.w("ld.param.u64 y, [p_y];")
+	p.w("ld.param.u32 rows, [p_rows];")
+	p.w("ld.param.u32 cols, [p_cols];")
+	p.w("ld.param.u64 estr, [p_estr];")
+	p.w("ld.param.u32 xstr, [p_xstr];")
+	p.w("mov.u32 slot, %%ctaid.y;")
+	p.w("setp.lt.u32 pp, slot, 4;")
+	p.w("ld.param.u32 t0, [p_ids0];")
+	p.w("ld.param.u32 t1, [p_ids1];")
+	p.w("selp.b32 ids, t0, t1, pp;")
+	p.w("and.b32 t2, slot, 3;")
+	p.w("shl.b32 t2, t2, 3;")
+	p.w("bfe.u32 eid, ids, t2, 8;")
+	p.w("mov.u32 tid, %%tid.x;")
+	p.w("shr.u32 warp, tid, 5;")
+	p.w("and.b32 lane, tid, 31;")
+	p.w("mov.u32 t0, %%ctaid.x;")
+	p.w("shl.b32 t0, t0, 3;")
+	p.w("add.u32 row, t0, warp;")
+	p.w("setp.ge.u32 pp, row, rows;")
+	p.w("@pp bra DONE;")
+	p.w("cvt.u64.u32 d0, eid;")
+	p.w("mul.lo.u64 d0, d0, estr;")
+	p.w("add.s64 rowp, w, d0;")
+	p.w("shr.u32 nsb, cols, 5;")
+	p.w("mul.lo.u32 t0, nsb, 34;")
+	p.w("mul.wide.u32 d1, row, t0;")
+	p.w("add.s64 rowp, rowp, d1;")
+	p.w("mul.lo.u32 t0, slot, xstr;")
+	p.w("mul.wide.u32 d1, t0, 4;")
+	p.w("add.s64 xbase, x, d1;")
+	p.w("mov.f32 acc, 0f00000000;")
+	p.w("mov.u32 sb, lane;")
+	p.label("LOOP")
+	p.w("setp.ge.u32 pq, sb, nsb;")
+	p.w("@pq bra REDUCE;")
+	p.w("mul.wide.u32 d1, sb, 34;")
+	p.w("add.s64 bp, rowp, d1;")
+	p.w("mul.wide.u32 d1, sb, 128;")
+	p.w("add.s64 xp, xbase, d1;")
+	p.w("ld.global.nc.u16 h, [bp];")
+	p.w("cvt.f32.f16 d, h;")
+	p.w("mov.f32 sacc, 0f00000000;")
+	for q := 0; q < 8; q++ { // 4 weights (two u16 loads) and 4 inputs at a time
+		p.w("ld.global.nc.u16 q0, [bp+%d];", 2+4*q)
+		p.w("ld.global.nc.u16 q1, [bp+%d];", 4+4*q)
+		p.w("ld.global.nc.v4.f32 {xa, xb, xc, xd}, [xp+%d];", 16*q)
+		for k, xr := range []string{"xa", "xb", "xc", "xd"} {
+			src := "q0"
+			if k >= 2 {
+				src = "q1"
+			}
+			p.w("bfe.s32 t0, %s, %d, 8;", src, 8*(k&1))
+			p.w("cvt.rn.f32.s32 wf, t0;")
+			p.w("fma.rn.f32 sacc, wf, %s, sacc;", xr)
+		}
+	}
+	p.w("fma.rn.f32 acc, sacc, d, acc;")
 	p.w("add.u32 sb, sb, 32;")
 	p.w("bra LOOP;")
 	p.label("REDUCE")
