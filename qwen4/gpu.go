@@ -48,7 +48,7 @@ type GPUBackend struct {
 	ExpertLayers int              // layers with an expert cache on the GPU
 	ExpertSlots  int              // cache slots per layer (of NExpert experts)
 	Swaps        int              // experts copied into the caches so far
-	Hits, Misses int              // routed-expert lookups served by the GPU caches / by the CPU
+	Hits, Misses int              // routed-expert lookups found in the GPU caches / not found (uploaded, or run on the CPU)
 	Shrinks      int              // times makeRoom shrank the expert caches
 
 	bat *gpuBatch // scratch of the batched ops (gpu_batch.go)
@@ -58,9 +58,12 @@ type GPUBackend struct {
 // one scale per 32, as llama.cpp does; false keeps the float kernels.
 var ExpertsQ8 = true
 
-// useQ8 reports whether ge's experts run with the integer kernels.
-func useQ8(ge *gpuExperts) bool {
-	return ExpertsQ8 && ge.gt <= cuda.IQ3XXS && ge.ut <= cuda.IQ3XXS && ge.dt <= cuda.IQ3XXS
+// useQ8 reports whether lw's experts (cached in ge) run with the integer kernels. Those load the
+// quantized inputs 16 bytes at a time, so both input widths must be multiples of 128 (Q8xBytes(n)
+// a multiple of 16).
+func useQ8(ge *gpuExperts, lw *layerWeights) bool {
+	return ExpertsQ8 && ge.gt <= cuda.IQ3XXS && ge.ut <= cuda.IQ3XXS && ge.dt <= cuda.IQ3XXS &&
+		lw.gateExps.Cols%128 == 0 && lw.downExps.Cols%128 == 0
 }
 
 // quantLocked queues quant_q8x: nvec vectors of n floats at xp (xstr floats apart) to out.
@@ -110,9 +113,9 @@ func iqType(t quant.Type) (cuda.IQType, bool) {
 	return 0, false
 }
 
-// MoE implements moeBackend. Each layer keeps a cache of its most used experts on the GPU
-// (least-frequently-used replacement, one swap per call); cached experts and the shared expert
-// run on the GPU while the CPU runs the rest.
+// MoE implements moeBackend. Each layer keeps a cache of experts on the GPU; with UploadMisses the
+// experts that miss are copied into slots picked by the cache policy and everything runs on the GPU,
+// otherwise the CPU runs the misses.
 func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []bool, cpu func(miss []int)) bool {
 	ge := g.iq[lw]
 	if ge == nil || len(sel) > 8 {
@@ -121,6 +124,9 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 	shG, shU, shD := g.mats[lw.gateShexp], g.mats[lw.upShexp], g.mats[lw.downShexp]
 	nff, n := lw.gateExps.Rows, lw.downExps.Rows
 	nsh := lw.gateShexp.Rows
+	// the cache bookkeeping below is shared state: hold the lock for all of it
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	ge.stats.use(sel)
 
 	// order[k] is the position in sel of the k-th expert computed on the GPU: the hits, then the
@@ -164,8 +170,6 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 			}
 		}
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
 	g.Hits += nh
 	g.Misses += len(sel) - nh
 	g.Swaps += nGPU - nh
@@ -183,7 +187,7 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 		}
 		return
 	}
-	q8x := useQ8(ge)
+	q8x := useQ8(ge, lw)
 	vbf := cuda.Q8xBytes(nff)
 	iq := func(t cuda.IQType, w *cuda.Buffer, estr uint64, xp, yp uintptr, rows, cols, xstr, cnt int, ids0, ids1 uint32) {
 		if err == nil {

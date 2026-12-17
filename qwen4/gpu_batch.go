@@ -352,7 +352,7 @@ func (g *GPUBackend) MoEBatch(lw *layerWeights, sels [][]int, xs, ys [][]float32
 	bt := g.batch()
 	err := g.Dev.Run(func() error {
 		err := bt.uploadX(xs, cols)
-		q8x := useQ8(ge)
+		q8x := useQ8(ge, lw)
 		vbf := cuda.Q8xBytes(nff)
 		if q8x && err == nil {
 			err = g.quantLocked(bt.x.Ptr, bt.xq.Ptr, cols, nb, cols)

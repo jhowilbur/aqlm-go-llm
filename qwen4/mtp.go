@@ -265,12 +265,18 @@ func (g *GPUBackend) mtpExperts(x *MTP) error {
 		return err
 	}
 	if ge.up, err = g.alloc(slots * lw.upExps.perExpt); err != nil {
+		g.Dev.Free(ge.gate)
 		return err
 	}
 	if ge.down, err = g.alloc(slots * lw.downExps.perExpt); err != nil {
+		g.Dev.Free(ge.gate)
+		g.Dev.Free(ge.up)
 		return err
 	}
 	if ge.stage, err = g.Dev.AllocHost(8 * per); err != nil {
+		g.Dev.Free(ge.gate)
+		g.Dev.Free(ge.up)
+		g.Dev.Free(ge.down)
 		return err
 	}
 	g.iq[lw] = ge

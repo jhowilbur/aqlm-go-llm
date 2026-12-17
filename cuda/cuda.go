@@ -269,12 +269,12 @@ func CopyDtoHLocked(h *HostBuffer, hoff int, b *Buffer, off, n int) error {
 	return check("cuMemcpyDtoHAsync", cuMemcpyDtoHAsync(unsafe.Add(h.Ptr, hoff), b.Ptr+uintptr(off), uintptr(n), 0))
 }
 
-// SyncLocked waits for the default stream.
 // CopyDtoDLocked queues a device-to-device copy of n bytes on the default stream.
 func CopyDtoDLocked(dst *Buffer, doff int, src *Buffer, soff, n int) error {
 	return check("cuMemcpyDtoDAsync", cuMemcpyDtoDAsync(dst.Ptr+uintptr(doff), src.Ptr+uintptr(soff), uintptr(n), 0))
 }
 
+// SyncLocked waits for the default stream.
 func SyncLocked() error { return check("cuStreamSynchronize", cuStreamSynchronize(0)) }
 
 // Module is compiled PTX.
