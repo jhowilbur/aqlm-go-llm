@@ -87,7 +87,9 @@ type State struct {
 	ckpts       []*checkpoint // the state after each token of the last Verify batch but its last
 	vLogits, vH [][]float32
 	vN          int
-	scratch *scratch
+	bsc         *batchScratch
+	gpuSSM      *gpuSSMState // the device copy of the linear-attention state (GPUBackend)
+	scratch     *scratch
 }
 
 // H is the trunk's residual after the last layer of the last token: the MTP block's h input.

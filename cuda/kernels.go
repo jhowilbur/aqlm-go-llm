@@ -268,3 +268,119 @@ func genMatVecQ8Q8() string {
 	b.WriteString("DONE:\n  ret;\n}\n")
 	return b.String()
 }
+
+// MatVecQ8BatchPTX holds matvec_q8_b2, matvec_q8_b3 and matvec_q8_b4: y_t = W·x_t for 2, 3 or 4
+// inputs, reading W once. Each token's sums are formed in exactly the order matvec_q8 uses, so
+// the results equal matvec_q8's bit for bit.
+//
+// Parameters: q, s, x, y (u64), rows, cols, xstr, ystr (u32): token t reads x[t*xstr:] and writes
+// y[t*ystr:] (strides in floats, multiples of 4).
+var MatVecQ8BatchPTX = genMatVecQ8Batch()
+
+// MatVecQ8BatchName is the entry point of the kernel for b tokens (2 to 4).
+func MatVecQ8BatchName(b int) string { return fmt.Sprintf("matvec_q8_b%d", b) }
+
+func genMatVecQ8Batch() string {
+	var b strings.Builder
+	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+	w(".version 8.0")
+	w(".target sm_80")
+	w(".address_size 64")
+	for nb := 2; nb <= 4; nb++ {
+		w("")
+		w(".visible .entry %s(.param .u64 p_q, .param .u64 p_s, .param .u64 p_x, .param .u64 p_y, .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_xstr, .param .u32 p_ystr)", MatVecQ8BatchName(nb))
+		w("{")
+		w("  .reg .pred %%p<4>;")
+		w("  .reg .b32 %%r<64>;")
+		w("  .reg .b64 %%rd<32>;")
+		w("  .reg .f32 %%f<64>;")
+		w("  .reg .f32 %%acc<4>;")
+		w("  .reg .f32 %%part<4>;")
+		w("  .reg .b64 %%xt<4>;")
+		w("  ld.param.u64 %%rd1, [p_q];")
+		w("  ld.param.u64 %%rd2, [p_s];")
+		w("  ld.param.u64 %%rd3, [p_x];")
+		w("  ld.param.u64 %%rd4, [p_y];")
+		w("  ld.param.u32 %%r1, [p_rows];")
+		w("  ld.param.u32 %%r2, [p_cols];")
+		w("  ld.param.u32 %%r40, [p_xstr];")
+		w("  ld.param.u32 %%r41, [p_ystr];")
+		w("  mov.u32 %%r3, %%ctaid.x;")
+		w("  mov.u32 %%r4, %%tid.x;")
+		w("  shr.u32 %%r5, %%r4, 5;")
+		w("  and.b32 %%r6, %%r4, 31;")
+		w("  shl.b32 %%r7, %%r3, 3;")
+		w("  add.u32 %%r8, %%r7, %%r5;") // row
+		w("  setp.ge.u32 %%p1, %%r8, %%r1;")
+		w("  @%%p1 bra DONE;")
+		w("  shr.u32 %%r9, %%r2, 4;")
+		w("  shr.u32 %%r10, %%r2, 5;")
+		w("  mul.wide.u32 %%rd5, %%r8, %%r2;")
+		w("  add.s64 %%rd5, %%rd1, %%rd5;")
+		w("  mul.wide.u32 %%rd6, %%r8, %%r10;")
+		w("  shl.b64 %%rd6, %%rd6, 2;")
+		w("  add.s64 %%rd6, %%rd2, %%rd6;")
+		w("  mul.wide.u32 %%rd20, %%r40, 4;") // x stride in bytes
+		w("  mov.b64 %%xt0, %%rd3;")
+		for t := 1; t < nb; t++ {
+			w("  add.s64 %%xt%d, %%xt%d, %%rd20;", t, t-1)
+		}
+		for t := 0; t < nb; t++ {
+			w("  mov.f32 %%acc%d, 0f00000000;", t)
+		}
+		w("  mov.u32 %%r11, %%r6;")
+		w("LOOP:")
+		w("  setp.ge.u32 %%p2, %%r11, %%r9;")
+		w("  @%%p2 bra REDUCE;")
+		w("  mul.wide.u32 %%rd7, %%r11, 16;")
+		w("  add.s64 %%rd8, %%rd5, %%rd7;")
+		w("  ld.global.nc.v4.u32 {%%r12, %%r13, %%r14, %%r15}, [%%rd8];")
+		// the 16 weights as floats, once for all tokens
+		for word := 0; word < 4; word++ {
+			for k := 0; k < 4; k++ {
+				w("  bfe.s32 %%r%d, %%r%d, %d, 8;", 20+4*word+k, 12+word, 8*k)
+				w("  cvt.rn.f32.s32 %%f%d, %%r%d;", 10+4*word+k, 20+4*word+k)
+			}
+		}
+		w("  shr.u32 %%r16, %%r11, 1;")
+		w("  mul.wide.u32 %%rd11, %%r16, 4;")
+		w("  add.s64 %%rd12, %%rd6, %%rd11;")
+		w("  ld.global.nc.f32 %%f7, [%%rd12];")
+		w("  mul.wide.u32 %%rd9, %%r11, 64;")
+		for t := 0; t < nb; t++ {
+			w("  add.s64 %%rd10, %%xt%d, %%rd9;", t)
+			w("  mov.f32 %%part%d, 0f00000000;", t)
+			for word := 0; word < 4; word++ {
+				w("  ld.global.nc.v4.f32 {%%f3, %%f4, %%f5, %%f6}, [%%rd10+%d];", word*16)
+				for k := 0; k < 4; k++ {
+					w("  fma.rn.f32 %%part%d, %%f%d, %%f%d, %%part%d;", t, 10+4*word+k, 3+k, t)
+				}
+			}
+			w("  fma.rn.f32 %%acc%d, %%f7, %%part%d, %%acc%d;", t, t, t)
+		}
+		w("  add.u32 %%r11, %%r11, 32;")
+		w("  bra LOOP;")
+		w("REDUCE:")
+		for t := 0; t < nb; t++ {
+			for _, off := range []int{16, 8, 4, 2, 1} {
+				w("  shfl.sync.bfly.b32 %%f8, %%acc%d, %d, 31, 0xffffffff;", t, off)
+				w("  add.f32 %%acc%d, %%acc%d, %%f8;", t, t)
+			}
+		}
+		w("  setp.ne.u32 %%p3, %%r6, 0;")
+		w("  @%%p3 bra DONE;")
+		w("  mul.wide.u32 %%rd13, %%r8, 4;")
+		w("  add.s64 %%rd14, %%rd4, %%rd13;")
+		w("  mul.wide.u32 %%rd21, %%r41, 4;")
+		for t := 0; t < nb; t++ {
+			w("  st.global.f32 [%%rd14], %%acc%d;", t)
+			if t < nb-1 {
+				w("  add.s64 %%rd14, %%rd14, %%rd21;")
+			}
+		}
+		w("DONE:")
+		w("  ret;")
+		w("}")
+	}
+	return b.String()
+}

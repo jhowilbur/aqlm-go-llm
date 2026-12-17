@@ -128,6 +128,10 @@ func TestSpeculative(t *testing.T) {
 	if v, err := strconv.Atoi(os.Getenv("QWEN4_DRAFTS")); err == nil {
 		drafts = v
 	}
+	if os.Getenv("QWEN4_BATCH") == "0" {
+		BatchVerify = false
+		defer func() { BatchVerify = true }()
+	}
 	// each new State costs device memory for its linear-attention state: run with fewer QWEN4_SLOTS
 	plain := func(ids []int) ([]int, time.Duration) {
 		s := m.NewState()
@@ -144,9 +148,15 @@ func TestSpeculative(t *testing.T) {
 		}
 		return out, time.Since(start)
 	}
+	var tm *Timers
+	if os.Getenv("QWEN4_TIMING") != "" {
+		tm = &Timers{}
+	}
 	spec := func(ids []int) ([]int, time.Duration, *Speculator) {
 		sp := &Speculator{M: m, X: x, S: m.NewState(), MS: m.NewMTPState(), Drafts: drafts}
 		sp.Prefill(ids)
+		Timing = tm
+		defer func() { Timing = nil }()
 		start := time.Now()
 		var out []int
 		for len(out) < n {
@@ -157,6 +167,7 @@ func TestSpeculative(t *testing.T) {
 		}
 		return out, time.Since(start), sp
 	}
+	var tDraft, tVerify, tCatch time.Duration
 	warm := tk.Encode(bpe.ChatPrompt([]bpe.Message{{Role: "user", Content: "Say hello."}}, true, false), true)
 	plain(warm)
 	var tPlain, tSpec time.Duration
@@ -176,9 +187,17 @@ func TestSpeculative(t *testing.T) {
 		nTok += n
 		steps += sp.Steps
 		gen += sp.Gen
+		tDraft += sp.TDraft
+		tVerify += sp.TVerify
+		tCatch += sp.TCatch
 		t.Logf("%q: greedy %.1f tok/s, speculative %.1f tok/s, %.2f tokens per verification",
 			p, float64(n)/ta.Seconds(), float64(n)/tb.Seconds(), float64(sp.Gen)/float64(sp.Steps))
 	}
 	t.Logf("all: greedy %.1f tok/s, speculative (%d drafts) %.1f tok/s, %.2f tokens per verification, outputs identical",
 		float64(nTok)/tPlain.Seconds(), drafts, float64(nTok)/tSpec.Seconds(), float64(gen)/float64(steps))
+	ms := func(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 / float64(steps) }
+	t.Logf("per verification: draft %.1f ms, verify %.1f ms, catch-up %.1f ms", ms(tDraft), ms(tVerify), ms(tCatch))
+	if tm != nil {
+		t.Logf("trunk stages per token during speculation (MTP steps included): %v", tm)
+	}
 }

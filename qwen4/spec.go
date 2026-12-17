@@ -1,6 +1,9 @@
 package qwen4
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // Speculative decoding with the MTP block: the block drafts tokens, the trunk checks them all in
 // one Verify call, and the state keeps the accepted ones.
@@ -88,9 +91,13 @@ func (m *Model) restore(s *State, slot int) {
 // logits of the next token and the trunk residual (the MTP block's h). The buffers belong to s and
 // stay valid until the next Verify. Call Keep afterwards to keep a prefix of toks.
 func (m *Model) Verify(s *State, toks []int) (logits, hs [][]float32) {
+	if m.canBatch(s, len(toks)) {
+		m.forwardBatch(s, toks)
+		return s.vLogits[:len(toks)], s.vH[:len(toks)]
+	}
 	if len(s.vLogits) < len(toks) {
-		s.vLogits = make([][]float32, len(toks))
-		s.vH = make([][]float32, len(toks))
+		s.vLogits = append(s.vLogits, make([][]float32, len(toks)-len(s.vLogits))...)
+		s.vH = append(s.vH, make([][]float32, len(toks)-len(s.vH))...)
 	}
 	for i, t := range toks {
 		lg := m.Forward(s, t)
@@ -127,6 +134,8 @@ type Speculator struct {
 	logits []float32 // the trunk's logits for the token after the last one fed
 	Steps  int       // verifications so far
 	Gen    int       // tokens generated so far
+
+	TDraft, TVerify, TCatch time.Duration // time spent drafting, verifying and catching the MTP cache up
 }
 
 // Prefill feeds the prompt to the trunk and the MTP block.
@@ -155,6 +164,7 @@ func (sp *Speculator) Next(emit func(tok int) bool) bool {
 	next := argmaxF(sp.logits)
 	pos := s.Pos
 	// drafts: (trunk h of pos-1, next) at pos -> d1, then (block h, d1) at pos+1 -> d2, ...
+	t0 := time.Now()
 	toks := []int{next}
 	h := s.h
 	for j := 0; j < nd; j++ {
@@ -164,6 +174,8 @@ func (sp *Speculator) Next(emit func(tok int) bool) bool {
 	}
 	ms.Truncate(pos+1, kvDim) // only the entry at pos came from true inputs
 	sp.Steps++
+	t1 := time.Now()
+	sp.TDraft += t1.Sub(t0)
 
 	logits, hs := m.Verify(s, toks)
 	k := 1 // tokens kept: next, then each draft that the trunk agrees with
@@ -172,10 +184,13 @@ func (sp *Speculator) Next(emit func(tok int) bool) bool {
 	}
 	m.Keep(s, k)
 	sp.logits = append(sp.logits[:0], logits[k-1]...)
+	t2 := time.Now()
+	sp.TVerify += t2.Sub(t1)
 	// the MTP cache catches up on the kept drafts with the trunk's h
 	for j := 1; j < k; j++ {
 		m.MTPStep(x, ms, hs[j-1], toks[j], pos+j, false)
 	}
+	sp.TCatch += time.Since(t2)
 	for j := 0; j < k; j++ {
 		sp.Gen++
 		if !emit(toks[j]) {

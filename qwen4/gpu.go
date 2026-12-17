@@ -41,10 +41,12 @@ type GPUBackend struct {
 	shg          *cuda.Buffer
 	shu          *cuda.Buffer
 	stage        *cuda.HostBuffer // pinned staging for the experts copied into the caches
-	ExpertLayers int // layers with an expert cache on the GPU
-	ExpertSlots  int // cache slots per layer (of NExpert experts)
-	Swaps        int // experts copied into the caches so far
-	Hits, Misses int // routed-expert lookups served by the GPU caches / by the CPU
+	ExpertLayers int              // layers with an expert cache on the GPU
+	ExpertSlots  int              // cache slots per layer (of NExpert experts)
+	Swaps        int              // experts copied into the caches so far
+	Hits, Misses int              // routed-expert lookups served by the GPU caches / by the CPU
+
+	bat *gpuBatch // scratch of the batched ops (gpu_batch.go)
 }
 
 // MaxExpertSlots caps the expert cache slots per layer (0: as many as fit).

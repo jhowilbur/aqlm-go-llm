@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"time"
 
 	"aqlm-inference/cuda"
 )
@@ -32,7 +33,6 @@ type gpuSSMState struct {
 type gpuSSM struct {
 	conv, delta *cuda.Function
 	w           map[*layerWeights]*gpuSSMWeights
-	states      map[*State]*gpuSSMState
 	qkvz, ba    *cuda.Buffer
 	co, o       *cuda.Buffer
 }
@@ -48,7 +48,7 @@ func (g *GPUBackend) enableSSM(m *Model) error {
 	if err != nil {
 		return err
 	}
-	s := &gpuSSM{w: map[*layerWeights]*gpuSSMWeights{}, states: map[*State]*gpuSSMState{}}
+	s := &gpuSSM{w: map[*layerWeights]*gpuSSMWeights{}}
 	if s.conv, err = mod.Function("ssm_conv"); err != nil {
 		return err
 	}
@@ -91,8 +91,8 @@ func (g *GPUBackend) enableSSM(m *Model) error {
 // ssmState returns the device copy of s's linear-attention state, creating it from the host
 // state the first time. From then on the device copy is the live one.
 func (g *GPUBackend) ssmState(m *Model, s *State) (*gpuSSMState, error) {
-	if ds := g.ssm.states[s]; ds != nil {
-		return ds, nil
+	if s.gpuSSM != nil {
+		return s.gpuSSM, nil
 	}
 	c := m.Config
 	ds := &gpuSSMState{st: make([]*cuda.Buffer, c.NLayer), hist: make([]*cuda.Buffer, c.NLayer)}
@@ -106,7 +106,7 @@ func (g *GPUBackend) ssmState(m *Model, s *State) (*gpuSSMState, error) {
 			src []float32
 		}{{&ds.st[il], s.ssm[il]}, {&ds.hist[il], s.conv[il]}} {
 			if err == nil {
-				if *p.dst, err = g.Dev.Alloc(4 * len(p.src)); err == nil {
+				if *p.dst, err = g.alloc(4 * len(p.src)); err == nil {
 					err = cuda.Upload(g.Dev, *p.dst, 0, p.src)
 				}
 			}
@@ -116,10 +116,23 @@ func (g *GPUBackend) ssmState(m *Model, s *State) (*gpuSSMState, error) {
 		freeSSMState(g.Dev, ds)
 		return nil, err
 	}
-	g.ssm.states[s] = ds
+	// the State holds its device state, which is freed when the State is collected
+	s.gpuSSM = ds
 	dev := g.Dev
 	runtime.AddCleanup(s, func(ds *gpuSSMState) { freeSSMState(dev, ds) }, ds)
 	return ds, nil
+}
+
+// alloc allocates device memory; when the device is full it first lets the garbage collector
+// free the device state of States no longer in use, then tries once more.
+func (g *GPUBackend) alloc(n int) (*cuda.Buffer, error) {
+	b, err := g.Dev.Alloc(n)
+	if err == nil {
+		return b, nil
+	}
+	runtime.GC()
+	time.Sleep(50 * time.Millisecond) // cleanups run in their own goroutine
+	return g.Dev.Alloc(n)
 }
 
 func freeSSMState(dev *cuda.Device, ds *gpuSSMState) {
@@ -224,7 +237,7 @@ func (g *GPUBackend) snapSSM(s *State, slot int, save bool) {
 		}
 		for _, p := range [2]struct{ live, snap **cuda.Buffer }{{&ds.st[il], &ds.snapSt[slot][il]}, {&ds.hist[il], &ds.snapHist[slot][il]}} {
 			if *p.snap == nil {
-				if *p.snap, err = g.Dev.Alloc((*p.live).Size); err != nil {
+				if *p.snap, err = g.alloc((*p.live).Size); err != nil {
 					panic(fmt.Sprintf("qwen4: GPU ssm snapshot: %v", err))
 				}
 			}
