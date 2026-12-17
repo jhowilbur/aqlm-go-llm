@@ -47,6 +47,9 @@ func maybeGPU(t *testing.T, m *Model) {
 	if err != nil {
 		mib = 6000
 	}
+	if v, err := strconv.Atoi(os.Getenv("QWEN4_ATTN_MIN")); err == nil {
+		AttnGPUMin = v
+	}
 	if v := os.Getenv("QWEN4_SLOTS"); v != "" {
 		MaxExpertSlots, _ = strconv.Atoi(v)
 	}
