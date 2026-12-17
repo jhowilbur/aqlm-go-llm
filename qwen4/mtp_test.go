@@ -1,0 +1,99 @@
+package qwen4
+
+import (
+	"os"
+	"strconv"
+	"testing"
+	"time"
+
+	"aqlm-inference/bpe"
+)
+
+func testTokenizer(t *testing.T, m *Model) *bpe.Tokenizer {
+	f := m.File
+	pre, _ := f.String("tokenizer.ggml.pre")
+	tk, err := bpe.New(f.Strings("tokenizer.ggml.tokens"), f.Int32s("tokenizer.ggml.token_type"), f.Strings("tokenizer.ggml.merges"), pre)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tk
+}
+
+var mtpPrompts = []string{
+	"Explain why the sky is blue, in a short paragraph.",
+	"Write a Python function that checks whether a number is prime.",
+	"List five tips for sleeping better.",
+}
+
+// TestMTPAcceptance decodes greedily with the trunk and, at every step, drafts two tokens with the
+// MTP block, then reports how often the drafts match the trunk's next tokens (QWEN4_MTP=path).
+func TestMTPAcceptance(t *testing.T) {
+	mtpPath := os.Getenv("QWEN4_MTP")
+	if mtpPath == "" {
+		t.Skip("set QWEN4_MTP to the MTP GGUF")
+	}
+	m, err := Load(modelPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	maybeGPU(t, m)
+	x, err := m.LoadMTP(mtpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g, ok := m.Backend.(*GPUBackend); ok {
+		if err := g.UploadMTP(x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tk := testTokenizer(t, m)
+	n := 64
+	if v, err := strconv.Atoi(os.Getenv("QWEN4_N")); err == nil {
+		n = v
+	}
+	kvDim := m.Config.NHeadKV * m.Config.HeadDim
+	var steps, ok1, ok2 int
+	var mtpTime time.Duration
+	for _, p := range mtpPrompts {
+		ids := tk.Encode(bpe.ChatPrompt([]bpe.Message{{Role: "user", Content: p}}, true, false), true)
+		s := m.NewState()
+		ms := m.NewMTPState()
+		var logits []float32
+		var prevH []float32
+		for i, id := range ids {
+			logits = m.Forward(s, id)
+			if i > 0 {
+				m.MTPStep(x, ms, prevH, id, i, false) // catch-up: (h of i-1, token i)
+			}
+			prevH = append(prevH[:0], s.H()...)
+		}
+		var out []int
+		var drafts [][2]int
+		for step := 0; step < n; step++ {
+			next := argmax(logits)
+			out = append(out, next)
+			pos := s.Pos
+			// draft: (h of pos-1, next) at pos -> d1; (h', d1) at pos+1 -> d2
+			start := time.Now()
+			d1 := argmax(m.MTPStep(x, ms, s.H(), next, pos, true))
+			d2 := argmax(m.MTPStep(x, ms, ms.H(), d1, pos+1, true))
+			ms.Truncate(pos+1, kvDim) // keep only the entry made from true inputs
+			mtpTime += time.Since(start)
+			drafts = append(drafts, [2]int{d1, d2})
+			logits = m.Forward(s, next)
+		}
+		for i := 0; i+2 < len(out); i++ {
+			steps++
+			if drafts[i][0] == out[i+1] {
+				ok1++
+				if drafts[i][1] == out[i+2] {
+					ok2++
+				}
+			}
+		}
+		t.Logf("%q -> %q", p, tk.Decode(out))
+	}
+	a1, a2 := float64(ok1)/float64(steps), float64(ok2)/float64(steps)
+	t.Logf("draft 1 accepted %.1f%%, drafts 1+2 accepted %.1f%% of %d steps: %.2f tokens per verify with 2 drafts; MTP %.1f ms per draft",
+		100*a1, 100*a2, steps, 1+a1+a2, float64(mtpTime.Milliseconds())/float64(2*steps))
+}
