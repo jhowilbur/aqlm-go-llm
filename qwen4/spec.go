@@ -68,6 +68,7 @@ func (m *Model) restore(s *State, slot int) {
 	s.tokens = s.tokens[:cp.nTok]
 	for il := 0; il < c.NLayer; il++ {
 		s.k[il] = s.k[il][:cp.kvLen[il]]
+		s.truncKV(il, cp.kvLen[il]/(c.NHeadKV*c.HeadDim))
 		s.v[il] = s.v[il][:cp.kvLen[il]]
 	}
 	sb, _ := m.Backend.(ssmSnapBackend)

@@ -134,6 +134,7 @@ func (ms *MTPState) Len() int { return ms.s.Pos }
 func (ms *MTPState) Truncate(pos int, kvDim int) {
 	if pos < ms.s.Pos {
 		ms.s.k[0] = ms.s.k[0][:pos*kvDim]
+		ms.s.truncKV(0, pos)
 		ms.s.v[0] = ms.s.v[0][:pos*kvDim]
 		ms.s.Pos = pos
 	}

@@ -27,29 +27,29 @@ func TestMatVecQ8Batch(t *testing.T) {
 		for i := range s {
 			s[i] = rng.Float32() / 100
 		}
-		x := make([]float32, 4*xstr)
+		x := make([]float32, MaxMatVecBatch*xstr)
 		for i := range x {
 			x[i] = float32(rng.NormFloat64())
 		}
 		qb, _ := d.Alloc(len(q))
 		sb, _ := d.Alloc(len(s) * 4)
 		xb, _ := d.Alloc(len(x) * 4)
-		yb, _ := d.Alloc(4 * ystr * 4)
+		yb, _ := d.Alloc(MaxMatVecBatch * ystr * 4)
 		must(t, Upload(d, qb, 0, q))
 		must(t, Upload(d, sb, 0, s))
 		must(t, Upload(d, xb, 0, x))
 		grid, blk := [3]uint32{uint32((rows + 7) / 8), 1, 1}, [3]uint32{256, 1, 1}
-		want := make([][]float32, 4)
-		for tk := 0; tk < 4; tk++ {
+		want := make([][]float32, MaxMatVecBatch)
+		for tk := 0; tk < MaxMatVecBatch; tk++ {
 			must(t, one.Launch(grid, blk, 0, qb.Ptr, sb.Ptr, xb.Ptr+uintptr(4*tk*xstr), yb.Ptr, rows, cols))
 			want[tk] = make([]float32, rows)
 			must(t, Download(d, yb, 0, want[tk]))
 		}
-		for nb := 2; nb <= 4; nb++ {
+		for nb := 2; nb <= MaxMatVecBatch; nb++ {
 			fn, err := mb.Function(MatVecQ8BatchName(nb))
 			must(t, err)
 			must(t, fn.Launch(grid, blk, 0, qb.Ptr, sb.Ptr, xb.Ptr, yb.Ptr, rows, cols, xstr, ystr))
-			y := make([]float32, 4*ystr)
+			y := make([]float32, MaxMatVecBatch*ystr)
 			must(t, Download(d, yb, 0, y))
 			for tk := 0; tk < nb; tk++ {
 				for r := 0; r < rows; r++ {

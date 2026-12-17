@@ -26,8 +26,9 @@ type GPUBackend struct {
 	cpu   CPUBackend
 	Bytes int64 // device bytes used by weights
 	model *Model
-	ssm   *gpuSSM // linear-attention layers run whole on the device
-	hc    *gpuHC  // hyper-connection mixers
+	ssm   *gpuSSM  // linear-attention layers run whole on the device
+	hc    *gpuHC   // hyper-connection mixers
+	att   *gpuAttn // full-attention softmax over the device copy of the cache
 
 	// routed experts kept in their GGUF format, per layer
 	iq           map[*layerWeights]*gpuExperts
@@ -616,6 +617,9 @@ func EnableGPU(m *Model, budgetMiB int) (*GPUBackend, error) {
 	}
 	if err := g.enableSSM(m); err != nil {
 		return nil, fmt.Errorf("linear attention: %w", err)
+	}
+	if err := g.enableAttn(m); err != nil {
+		return nil, err
 	}
 	if err := g.enableExperts(m, 400); err != nil {
 		return nil, fmt.Errorf("experts: %w", err)

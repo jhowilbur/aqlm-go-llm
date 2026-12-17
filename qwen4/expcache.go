@@ -58,13 +58,26 @@ func (s *expStats) use(sel []int) {
 
 // victim returns the slot to evict: an empty one, else the largest age/2^class among the slots
 // whose expert the current token does not use. -1 if every slot is in use by this token.
-func (s *expStats) victim(expOf []int16) int {
+func (s *expStats) victim(expOf []int16) int { return s.victimKeep(expOf, nil) }
+
+// victimKeep is victim, but it also passes over the experts with keep[e] > 0 (needed by later
+// tokens of the same batch) while another slot can go.
+func (s *expStats) victimKeep(expOf []int16, keep []int16) int {
+	if keep != nil {
+		if sl := s.victimKeep2(expOf, keep); sl >= 0 {
+			return sl
+		}
+	}
+	return s.victimKeep2(expOf, nil)
+}
+
+func (s *expStats) victimKeep2(expOf []int16, keep []int16) int {
 	best, bestScore := -1, -1.0
 	for sl, e := range expOf {
 		if e < 0 {
 			return sl
 		}
-		if s.usedGen[e] == s.clock {
+		if s.usedGen[e] == s.clock || (keep != nil && keep[e] > 0) {
 			continue
 		}
 		score := math.Ldexp(float64(s.clock-s.last[e]), -int(s.class[e]))
