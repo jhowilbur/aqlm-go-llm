@@ -83,6 +83,10 @@ type State struct {
 	conv    [][]float32 // per layer: [kernel-1][channels], oldest first
 	pleHist [][]float32 // [(kernel-1)*ngram][hcDim], oldest first
 	h       []float32   // the residual streams after the last layer of the last token (the MTP block's input)
+
+	ckpts       []*checkpoint // the state after each token of the last Verify batch but its last
+	vLogits, vH [][]float32
+	vN          int
 	scratch *scratch
 }
 

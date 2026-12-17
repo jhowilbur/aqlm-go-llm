@@ -97,3 +97,88 @@ func TestMTPAcceptance(t *testing.T) {
 	t.Logf("draft 1 accepted %.1f%%, drafts 1+2 accepted %.1f%% of %d steps: %.2f tokens per verify with 2 drafts; MTP %.1f ms per draft",
 		100*a1, 100*a2, steps, 1+a1+a2, float64(mtpTime.Milliseconds())/float64(2*steps))
 }
+
+// TestSpeculative checks that MTP speculative decoding gives exactly the trunk's greedy output and
+// compares their speed (QWEN4_MTP=path, QWEN4_DRAFTS=1..3).
+func TestSpeculative(t *testing.T) {
+	mtpPath := os.Getenv("QWEN4_MTP")
+	if mtpPath == "" {
+		t.Skip("set QWEN4_MTP to the MTP GGUF")
+	}
+	m, err := Load(modelPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	maybeGPU(t, m)
+	x, err := m.LoadMTP(mtpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g, ok := m.Backend.(*GPUBackend); ok {
+		if err := g.UploadMTP(x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tk := testTokenizer(t, m)
+	n := 96
+	if v, err := strconv.Atoi(os.Getenv("QWEN4_N")); err == nil {
+		n = v
+	}
+	drafts := 2
+	if v, err := strconv.Atoi(os.Getenv("QWEN4_DRAFTS")); err == nil {
+		drafts = v
+	}
+	// each new State costs device memory for its linear-attention state: run with fewer QWEN4_SLOTS
+	plain := func(ids []int) ([]int, time.Duration) {
+		s := m.NewState()
+		var lg []float32
+		for _, id := range ids {
+			lg = m.Forward(s, id)
+		}
+		start := time.Now()
+		var out []int
+		for len(out) < n {
+			tok := argmax(lg)
+			out = append(out, tok)
+			lg = m.Forward(s, tok)
+		}
+		return out, time.Since(start)
+	}
+	spec := func(ids []int) ([]int, time.Duration, *Speculator) {
+		sp := &Speculator{M: m, X: x, S: m.NewState(), MS: m.NewMTPState(), Drafts: drafts}
+		sp.Prefill(ids)
+		start := time.Now()
+		var out []int
+		for len(out) < n {
+			sp.Next(func(tok int) bool {
+				out = append(out, tok)
+				return len(out) < n
+			})
+		}
+		return out, time.Since(start), sp
+	}
+	warm := tk.Encode(bpe.ChatPrompt([]bpe.Message{{Role: "user", Content: "Say hello."}}, true, false), true)
+	plain(warm)
+	var tPlain, tSpec time.Duration
+	var nTok, steps, gen int
+	for _, p := range mtpPrompts {
+		ids := tk.Encode(bpe.ChatPrompt([]bpe.Message{{Role: "user", Content: p}}, true, false), true)
+		a, ta := plain(ids)
+		b, tb, sp := spec(ids)
+		for i := range a {
+			if a[i] != b[i] {
+				t.Fatalf("%q: token %d differs: greedy %d %q, speculative %d %q\ngreedy: %q\nspec:   %q",
+					p, i, a[i], tk.Decode(a[i:i+1]), b[i], tk.Decode(b[i:i+1]), tk.Decode(a), tk.Decode(b))
+			}
+		}
+		tPlain += ta
+		tSpec += tb
+		nTok += n
+		steps += sp.Steps
+		gen += sp.Gen
+		t.Logf("%q: greedy %.1f tok/s, speculative %.1f tok/s, %.2f tokens per verification",
+			p, float64(n)/ta.Seconds(), float64(n)/tb.Seconds(), float64(sp.Gen)/float64(sp.Steps))
+	}
+	t.Logf("all: greedy %.1f tok/s, speculative (%d drafts) %.1f tok/s, %.2f tokens per verification, outputs identical",
+		float64(nTok)/tPlain.Seconds(), drafts, float64(nTok)/tSpec.Seconds(), float64(gen)/float64(steps))
+}

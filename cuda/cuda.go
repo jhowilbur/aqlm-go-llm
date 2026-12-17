@@ -37,6 +37,7 @@ var (
 	cuMemcpyHtoDAsync        func(dst uintptr, src unsafe.Pointer, n uintptr, stream uintptr) result
 	cuMemcpyDtoHAsync        func(dst unsafe.Pointer, src uintptr, n uintptr, stream uintptr) result
 	cuStreamSynchronize      func(stream uintptr) result
+	cuMemcpyDtoDAsync        func(dst, src uintptr, n uintptr, stream uintptr) result
 	loadOnce                 sync.Once
 	loadErr                  error
 )
@@ -81,6 +82,7 @@ func load() error {
 		reg(&cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2")
 		reg(&cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2")
 		reg(&cuStreamSynchronize, "cuStreamSynchronize")
+		reg(&cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2")
 	})
 	return loadErr
 }
@@ -268,6 +270,11 @@ func CopyDtoHLocked(h *HostBuffer, hoff int, b *Buffer, off, n int) error {
 }
 
 // SyncLocked waits for the default stream.
+// CopyDtoDLocked queues a device-to-device copy of n bytes on the default stream.
+func CopyDtoDLocked(dst *Buffer, doff int, src *Buffer, soff, n int) error {
+	return check("cuMemcpyDtoDAsync", cuMemcpyDtoDAsync(dst.Ptr+uintptr(doff), src.Ptr+uintptr(soff), uintptr(n), 0))
+}
+
 func SyncLocked() error { return check("cuStreamSynchronize", cuStreamSynchronize(0)) }
 
 // Module is compiled PTX.

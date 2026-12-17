@@ -24,6 +24,8 @@ type gpuSSMWeights struct {
 // gpuSSMState is one sequence's linear-attention state on the device, per layer.
 type gpuSSMState struct {
 	st, hist []*cuda.Buffer
+	snapSt   [][]*cuda.Buffer // [slot][layer] saved copies (see SaveSSM)
+	snapHist [][]*cuda.Buffer
 }
 
 // gpuSSM holds the kernels and scratch buffers shared by all linear-attention layers.
@@ -121,7 +123,9 @@ func (g *GPUBackend) ssmState(m *Model, s *State) (*gpuSSMState, error) {
 }
 
 func freeSSMState(dev *cuda.Device, ds *gpuSSMState) {
-	for _, l := range [][]*cuda.Buffer{ds.st, ds.hist} {
+	all := append([][]*cuda.Buffer{ds.st, ds.hist}, ds.snapSt...)
+	all = append(all, ds.snapHist...)
+	for _, l := range all {
 		for _, b := range l {
 			if b != nil {
 				dev.Free(b)
@@ -187,4 +191,64 @@ func (g *GPUBackend) LinearAttn(s *State, il int, lw *layerWeights, x, out []flo
 	}
 	copy(out[:lw.ssmOut.Rows], g.yh.F32())
 	return true
+}
+
+// OwnsSSM implements ssmSnapBackend.
+func (g *GPUBackend) OwnsSSM(s *State, il int) bool {
+	return g.ssm != nil && g.model != nil && g.ssm.w[&g.model.w.layers[il]] != nil
+}
+
+// SaveSSM implements ssmSnapBackend: copies s's device state into slot (allocated on first use).
+func (g *GPUBackend) SaveSSM(s *State, slot int) { g.snapSSM(s, slot, true) }
+
+// LoadSSM implements ssmSnapBackend: copies slot back into s's device state.
+func (g *GPUBackend) LoadSSM(s *State, slot int) { g.snapSSM(s, slot, false) }
+
+func (g *GPUBackend) snapSSM(s *State, slot int, save bool) {
+	if g.ssm == nil || g.model == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ds, err := g.ssmState(g.model, s)
+	if err != nil {
+		panic(fmt.Sprintf("qwen4: GPU ssm state: %v", err))
+	}
+	for len(ds.snapSt) <= slot {
+		ds.snapSt = append(ds.snapSt, make([]*cuda.Buffer, len(ds.st)))
+		ds.snapHist = append(ds.snapHist, make([]*cuda.Buffer, len(ds.hist)))
+	}
+	for il := range ds.st {
+		if ds.st[il] == nil {
+			continue
+		}
+		for _, p := range [2]struct{ live, snap **cuda.Buffer }{{&ds.st[il], &ds.snapSt[slot][il]}, {&ds.hist[il], &ds.snapHist[slot][il]}} {
+			if *p.snap == nil {
+				if *p.snap, err = g.Dev.Alloc((*p.live).Size); err != nil {
+					panic(fmt.Sprintf("qwen4: GPU ssm snapshot: %v", err))
+				}
+			}
+		}
+	}
+	err = g.Dev.Run(func() error {
+		for il := range ds.st {
+			if ds.st[il] == nil {
+				continue
+			}
+			pairs := [2][2]*cuda.Buffer{{ds.st[il], ds.snapSt[slot][il]}, {ds.hist[il], ds.snapHist[slot][il]}}
+			for _, pr := range pairs {
+				dst, src := pr[1], pr[0]
+				if !save {
+					dst, src = pr[0], pr[1]
+				}
+				if err := cuda.CopyDtoDLocked(dst, 0, src, 0, src.Size); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		panic(fmt.Sprintf("qwen4: GPU ssm snapshot: %v", err))
+	}
 }
