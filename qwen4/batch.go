@@ -108,7 +108,12 @@ func (m *Model) hcMixBatch(s *State, bs *batchScratch, b int, wNorm []float32, d
 // calls, but each step of each layer runs for all tokens in one device round trip. It writes each
 // token's logits and residual into s.vLogits and s.vH, and saves the state after every token but
 // the last into checkpoint slots 0, 1, ... (for Keep). Use it only when canBatch.
-func (m *Model) forwardBatch(s *State, toks []int) {
+func (m *Model) forwardBatch(s *State, toks []int) { m.forwardBatchMode(s, toks, false) }
+
+// forwardBatchMode is forwardBatch; with pre (prompt prefill) it saves no checkpoints or SSM
+// snapshots, computes the logits of the last token only (into s.vLogits[0]) and leaves nothing
+// for Keep.
+func (m *Model) forwardBatchMode(s *State, toks []int, pre bool) {
 	c := m.Config
 	w := m.w
 	n := c.NEmbd
@@ -147,7 +152,7 @@ func (m *Model) forwardBatch(s *State, toks []int) {
 
 	// host checkpoints of the tokens but the last; the device SSM state is snapshotted by
 	// LinearAttnBatch into the same slots
-	for j := 0; j < b-1; j++ {
+	for j := 0; j < b-1 && !pre; j++ {
 		for len(s.ckpts) <= j {
 			s.ckpts = append(s.ckpts, &checkpoint{})
 		}
@@ -190,7 +195,7 @@ func (m *Model) forwardBatch(s *State, toks []int) {
 			m.matVecs([]*Mat{lw.pleKey, lw.pleValue}, bs.pleEmb[:b], outs3(bs.pleKey, bs.pleVal))
 			for j := 0; j < b; j++ {
 				m.pleApply(s, lw, bs.res[j], bs.pleKey[j], bs.pleVal[j])
-				if j < b-1 {
+				if j < b-1 && !pre {
 					cp := s.ckpts[j]
 					for i, row := range s.pleHist {
 						cp.ple[i] = append(cp.ple[i][:0], row...)
@@ -207,7 +212,7 @@ func (m *Model) forwardBatch(s *State, toks []int) {
 			tick(&tm.HCMix, &last)
 		}
 		if c.Recurrent[il] {
-			if !bb.LinearAttnBatch(s, il, lw, bs.cur[:b], bs.out[:b], true) {
+			if !bb.LinearAttnBatch(s, il, lw, bs.cur[:b], bs.out[:b], !pre) {
 				panic("qwen4: ForwardBatch: linear attention not on the device")
 			}
 			if tm != nil {
@@ -236,6 +241,28 @@ func (m *Model) forwardBatch(s *State, toks []int) {
 		}
 	}
 
+	if s.h == nil {
+		s.h = make([]float32, hcDim)
+	}
+	if pre {
+		copy(s.h, bs.res[b-1])
+		// the head for the last token only: move it to slot 0
+		bs.res[0], bs.res[b-1] = bs.res[b-1], bs.res[0]
+		m.hcMixBatch(s, bs, 1, w.hcHeadNorm, w.hcHeadDown, w.hcHeadUp, bs.cur, nil)
+		if len(s.vLogits) == 0 {
+			s.vLogits = append(s.vLogits, nil)
+		}
+		if len(s.vLogits[0]) != w.output.Rows {
+			s.vLogits[0] = make([]float32, w.output.Rows)
+		}
+		m.matVecs([]*Mat{w.output}, bs.cur[:1], [][][]float32{{s.vLogits[0]}})
+		if tm != nil {
+			tick(&tm.Head, &last)
+		}
+		s.Pos += b
+		s.vN = 0
+		return
+	}
 	if len(s.vLogits) < b {
 		s.vLogits = append(s.vLogits, make([][]float32, b-len(s.vLogits))...)
 		s.vH = append(s.vH, make([][]float32, b-len(s.vH))...)
@@ -344,4 +371,26 @@ func (m *Model) ffnBatch(s *State, lw *layerWeights, b int) {
 			axpy(router[e]/wsum, ys[i*n:(i+1)*n], out)
 		}
 	}
+}
+
+// PrefillBatch is the most prompt tokens Prefill runs in one batch (at most MaxBatch).
+var PrefillBatch = MaxBatch
+
+// Prefill feeds ids to s like a Forward call per token, but runs them MaxBatch at a time through
+// the batched path when the backend can (canBatch), so each weight matrix is read once per batch.
+// It returns the logits of the token after the last id (valid until the next call on s).
+func (m *Model) Prefill(s *State, ids []int) []float32 {
+	var lg []float32
+	for i := 0; i < len(ids); {
+		b := min(PrefillBatch, MaxBatch, len(ids)-i)
+		if b >= 2 && m.canBatch(s, b) {
+			m.forwardBatchMode(s, ids[i:i+b], true)
+			lg = s.vLogits[0]
+		} else {
+			b = 1
+			lg = m.Forward(s, ids[i])
+		}
+		i += b
+	}
+	return lg
 }

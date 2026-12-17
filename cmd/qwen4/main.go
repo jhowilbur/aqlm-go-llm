@@ -35,6 +35,7 @@ func main() {
 	gpu := flag.Bool("gpu", false, "run matrix products on the NVIDIA GPU (CUDA driver, no cgo)")
 	gpuMem := flag.Int("gpu-mem", 6000, "MiB of GPU memory to fill with weights")
 	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile")
+	seqPrefill := flag.Bool("seq-prefill", false, "feed the prompt one token at a time (no batched prefill)")
 	flag.Parse()
 
 	start := time.Now()
@@ -68,8 +69,12 @@ func main() {
 		ids := tk.Encode(text, true)
 		t0 := time.Now()
 		var logits []float32
-		for _, id := range ids {
-			logits = m.Forward(s, id)
+		if *seqPrefill {
+			for _, id := range ids {
+				logits = m.Forward(s, id)
+			}
+		} else {
+			logits = m.Prefill(s, ids)
 		}
 		prefill := time.Since(t0)
 		t0 = time.Now()

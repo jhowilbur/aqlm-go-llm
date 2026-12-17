@@ -14,7 +14,7 @@ import (
 // the expert cache).
 
 // MaxBatch is the most tokens a batched op takes.
-const MaxBatch = 4
+const MaxBatch = cuda.MaxMatVecBatch
 
 type gpuBatch struct {
 	fnB    [MaxBatch + 1]*cuda.Function // matvec_q8_bN for N = 2..MaxBatch
@@ -347,6 +347,17 @@ func (g *GPUBackend) MoEBatch(lw *layerWeights, sels [][]int, xs, ys [][]float32
 		nh, nGPU     int
 	}
 	plans := make([]plan, nb)
+	// keep[e]: uses of expert e by the tokens not yet planned, so that a miss of an earlier token
+	// does not evict an expert a later one is about to hit
+	var keep []int16
+	if nb > 1 {
+		keep = make([]int16, len(ge.slotOf))
+		for _, sel := range sels {
+			for _, e := range sel {
+				keep[e]++
+			}
+		}
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	bt := g.batch()
@@ -379,6 +390,11 @@ func (g *GPUBackend) MoEBatch(lw *layerWeights, sels [][]int, xs, ys [][]float32
 			}
 			p := &plans[t]
 			ge.stats.use(sel)
+			if keep != nil {
+				for _, e := range sel {
+					keep[e]--
+				}
+			}
 			var miss [8]bool
 			for i, e := range sel {
 				if sl := ge.slotOf[e]; sl >= 0 {
@@ -393,7 +409,7 @@ func (g *GPUBackend) MoEBatch(lw *layerWeights, sels [][]int, xs, ys [][]float32
 				if !miss[i] {
 					continue
 				}
-				sl := ge.stats.victim(ge.expOf)
+				sl := ge.stats.victimKeep(ge.expOf, keep)
 				if sl < 0 {
 					return fmt.Errorf("no cache slot free for expert %d", e)
 				}

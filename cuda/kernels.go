@@ -277,7 +277,10 @@ func genMatVecQ8Q8() string {
 // y[t*ystr:] (strides in floats, multiples of 4).
 var MatVecQ8BatchPTX = genMatVecQ8Batch()
 
-// MatVecQ8BatchName is the entry point of the kernel for b tokens (2 to 4).
+// MaxMatVecBatch is the largest b with a matvec_q8_bN kernel.
+const MaxMatVecBatch = 16
+
+// MatVecQ8BatchName is the entry point of the kernel for b tokens (2 to MaxMatVecBatch).
 func MatVecQ8BatchName(b int) string { return fmt.Sprintf("matvec_q8_b%d", b) }
 
 func genMatVecQ8Batch() string {
@@ -286,7 +289,7 @@ func genMatVecQ8Batch() string {
 	w(".version 8.0")
 	w(".target sm_80")
 	w(".address_size 64")
-	for nb := 2; nb <= 4; nb++ {
+	for nb := 2; nb <= MaxMatVecBatch; nb++ {
 		w("")
 		w(".visible .entry %s(.param .u64 p_q, .param .u64 p_s, .param .u64 p_x, .param .u64 p_y, .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_xstr, .param .u32 p_ystr)", MatVecQ8BatchName(nb))
 		w("{")
@@ -294,9 +297,9 @@ func genMatVecQ8Batch() string {
 		w("  .reg .b32 %%r<64>;")
 		w("  .reg .b64 %%rd<32>;")
 		w("  .reg .f32 %%f<64>;")
-		w("  .reg .f32 %%acc<4>;")
-		w("  .reg .f32 %%part<4>;")
-		w("  .reg .b64 %%xt<4>;")
+		w("  .reg .f32 %%acc<%d>;", nb)
+		w("  .reg .f32 %%part<%d>;", nb)
+		w("  .reg .b64 %%xt<%d>;", nb)
 		w("  ld.param.u64 %%rd1, [p_q];")
 		w("  ld.param.u64 %%rd2, [p_s];")
 		w("  ld.param.u64 %%rd3, [p_x];")
