@@ -26,8 +26,8 @@ type GPUBackend struct {
 	cpu   CPUBackend
 	Bytes int64 // device bytes used by weights
 	model *Model
-	ssm   *gpuSSM // linear-attention layers run whole on the device
-	hc    *gpuHC  // hyper-connection mixers
+	ssm   *gpuSSM  // linear-attention layers run whole on the device
+	hc    *gpuHC   // hyper-connection mixers
 	att   *gpuAttn // full-attention softmax over the device copy of the cache
 
 	// routed experts kept in their GGUF format, per layer
