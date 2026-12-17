@@ -89,6 +89,7 @@ type State struct {
 	vN          int
 	bsc         *batchScratch
 	gpuSSM      *gpuSSMState // the device copy of the linear-attention state (GPUBackend)
+	gpuKV       *gpuKVState  // the device copy of the full-attention cache (GPUBackend)
 	scratch     *scratch
 }
 

@@ -116,7 +116,9 @@ func (m *Model) fullAttn(s *State, il int, lw *layerWeights, x, out []float32) {
 	s.v[il] = append(s.v[il], vNew...)
 
 	o := sc.attnOut[:c.NHead*D]
-	m.attend(sc.q, s.k[il], s.v[il], pos+1, o)
+	if ab, ok := m.Backend.(attnBackend); !ok || !ab.Attend(s, il, [][]float32{sc.q}, s.k[il], s.v[il], pos, [][]float32{o}) {
+		m.attend(sc.q, s.k[il], s.v[il], pos+1, o)
+	}
 	m.Backend.MatVec(lw.wo, o, out)
 }
 

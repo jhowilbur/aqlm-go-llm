@@ -324,8 +324,10 @@ func (m *Model) fullAttnBatch(s *State, il int, lw *layerWeights, b, pos0 int) {
 		s.k[il] = append(s.k[il], k...)
 		s.v[il] = append(s.v[il], bs.v[j]...)
 	}
-	for j := 0; j < b; j++ {
-		m.attend(bs.q[j], s.k[il], s.v[il], pos0+j+1, bs.attn[j])
+	if ab, ok := m.Backend.(attnBackend); !ok || !ab.Attend(s, il, bs.q[:b], s.k[il], s.v[il], pos0, bs.attn[:b]) {
+		for j := 0; j < b; j++ {
+			m.attend(bs.q[j], s.k[il], s.v[il], pos0+j+1, bs.attn[j])
+		}
 	}
 	wo := make([][][]float32, b)
 	for j := range wo {
