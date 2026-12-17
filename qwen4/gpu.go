@@ -32,6 +32,10 @@ type GPUBackend struct {
 	// routed experts kept in their GGUF format, per layer
 	iq           map[*layerWeights]*gpuExperts
 	iqFn         [5]*cuda.Function // by cuda.IQType
+	iqFnQ        [4]*cuda.Function // the integer kernels (inputs quantized by quantFn)
+	iqFnQH       [4]*cuda.Function // the same with half a warp per row, for rows of at most 512
+	quantFn      *cuda.Function
+	xq, gq       *cuda.Buffer // quantized expert inputs: x, and the 8 slots' activations
 	iqTab        [5]*cuda.Buffer
 	sgn          *cuda.Buffer
 	siluFn       *cuda.Function
@@ -48,6 +52,34 @@ type GPUBackend struct {
 	Shrinks      int              // times makeRoom shrank the expert caches
 
 	bat *gpuBatch // scratch of the batched ops (gpu_batch.go)
+}
+
+// ExpertsQ8 runs the i-quant experts with integer (dp4a) kernels on inputs quantized to int8 with
+// one scale per 32, as llama.cpp does; false keeps the float kernels.
+var ExpertsQ8 = true
+
+// useQ8 reports whether ge's experts run with the integer kernels.
+func useQ8(ge *gpuExperts) bool {
+	return ExpertsQ8 && ge.gt <= cuda.IQ3XXS && ge.ut <= cuda.IQ3XXS && ge.dt <= cuda.IQ3XXS
+}
+
+// quantLocked queues quant_q8x: nvec vectors of n floats at xp (xstr floats apart) to out.
+func (g *GPUBackend) quantLocked(xp, out uintptr, n, nvec, xstr int) error {
+	nw := nvec * n / 32
+	return g.quantFn.LaunchLocked([3]uint32{uint32((nw + 7) / 8), 1, 1}, [3]uint32{256, 1, 1}, 0,
+		xp, out, uint32(n), uint32(nvec), uint32(xstr))
+}
+
+// iqLocked queues one i-quant kernel over cnt slots (q8: the integer kernel, xp quantized).
+func (g *GPUBackend) iqLocked(q8 bool, t cuda.IQType, w *cuda.Buffer, estr uint64, xp, yp uintptr, rows, cols, xstr, cnt int, ids0, ids1 uint32) error {
+	fn, rpb := g.iqFn[t], 8 // rows per block
+	if q8 && cols <= 512 {
+		fn, rpb = g.iqFnQH[t], 16
+	} else if q8 {
+		fn = g.iqFnQ[t]
+	}
+	return fn.LaunchLocked([3]uint32{uint32((rows + rpb - 1) / rpb), uint32(cnt), 1}, [3]uint32{256, 1, 1}, 0,
+		w.Ptr, xp, yp, g.iqTab[t].Ptr, g.sgn.Ptr, uint32(rows), uint32(cols), estr, uint32(xstr), ids0, ids1)
 }
 
 // MaxExpertSlots caps the expert cache slots per layer (0: as many as fit).
@@ -151,10 +183,11 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 		}
 		return
 	}
+	q8x := useQ8(ge)
+	vbf := cuda.Q8xBytes(nff)
 	iq := func(t cuda.IQType, w *cuda.Buffer, estr uint64, xp, yp uintptr, rows, cols, xstr, cnt int, ids0, ids1 uint32) {
 		if err == nil {
-			err = g.iqFn[t].LaunchLocked([3]uint32{uint32((rows + 7) / 8), uint32(cnt), 1}, blk, 0,
-				w.Ptr, xp, yp, g.iqTab[t].Ptr, g.sgn.Ptr, uint32(rows), uint32(cols), estr, uint32(xstr), ids0, ids1)
+			err = g.iqLocked(q8x, t, w, estr, xp, yp, rows, cols, xstr, cnt, ids0, ids1)
 		}
 	}
 	q8 := func(gm *gpuMat, m *Mat, xp, yp uintptr) {
@@ -175,6 +208,17 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 		ids0, ids1 := pack(k0, cnt)
 		gp := g.gbuf.Ptr + uintptr(4*k0*nff)
 		up := g.ubuf.Ptr + uintptr(4*k0*nff)
+		if q8x {
+			iq(ge.gt, ge.gate, ge.gs, g.xq.Ptr, gp, nff, cols, 0, cnt, ids0, ids1)
+			iq(ge.ut, ge.up, ge.us, g.xq.Ptr, up, nff, cols, 0, cnt, ids0, ids1)
+			silu(gp, up, cnt*nff)
+			gq := g.gq.Ptr + uintptr(k0*vbf)
+			if err == nil {
+				err = g.quantLocked(gp, gq, nff, cnt, nff)
+			}
+			iq(ge.dt, ge.down, ge.ds, gq, g.dbuf.Ptr+uintptr(4*k0*n), n, nff, vbf, cnt, ids0, ids1)
+			return
+		}
 		iq(ge.gt, ge.gate, ge.gs, g.xbuf.Ptr, gp, nff, cols, 0, cnt, ids0, ids1)
 		iq(ge.ut, ge.up, ge.us, g.xbuf.Ptr, up, nff, cols, 0, cnt, ids0, ids1)
 		silu(gp, up, cnt*nff)
@@ -183,6 +227,9 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 	}
 	rerr := g.Dev.Run(func() error {
 		err = cuda.CopyHtoDLocked(g.xbuf, 0, g.xh, 0, 4*cols)
+		if q8x && err == nil {
+			err = g.quantLocked(g.xbuf.Ptr, g.xq.Ptr, cols, 1, cols)
+		}
 		// the hits and the shared expert run while the CPU stages the misses
 		experts(0, nh)
 		q8(shG, lw.gateShexp, g.xbuf.Ptr, g.shg.Ptr)
@@ -249,6 +296,17 @@ func (g *GPUBackend) enableExperts(m *Model, reserveMiB int) error {
 	if g.siluFn, err = mod.Function("silu_mul"); err != nil {
 		return err
 	}
+	for t := cuda.IQ2XXS; t <= cuda.IQ3XXS; t++ {
+		if g.iqFnQ[t], err = mod.Function(cuda.IQKernelNameQ8(t)); err != nil {
+			return err
+		}
+		if g.iqFnQH[t], err = mod.Function(cuda.IQKernelNameQ8H(t)); err != nil {
+			return err
+		}
+	}
+	if g.quantFn, err = mod.Function("quant_q8x"); err != nil {
+		return err
+	}
 	for i, qt := range []quant.Type{quant.IQ2_XXS, quant.IQ2_XS, quant.IQ2_S, quant.IQ3_XXS} {
 		tab := quant.GridTable(qt)
 		if g.iqTab[i], err = dev.Alloc(len(tab)); err != nil {
@@ -279,6 +337,8 @@ func (g *GPUBackend) enableExperts(m *Model, reserveMiB int) error {
 	g.dbuf = alloc(4 * 9 * c.NEmbd)
 	g.shg = alloc(4 * c.NFFShexp)
 	g.shu = alloc(4 * c.NFFShexp)
+	g.xq = alloc(cuda.Q8xBytes(c.NEmbd))
+	g.gq = alloc(8 * cuda.Q8xBytes(c.NFFExp))
 	if err != nil {
 		return err
 	}

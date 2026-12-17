@@ -23,6 +23,10 @@ func TestIQSpeed(t *testing.T) {
 	for _, it := range iqTypes {
 		fn, err := mod.Function(IQKernelName(it.g))
 		must(t, err)
+		fq, err := mod.Function(IQKernelNameQ8(it.g))
+		must(t, err)
+		fh, err := mod.Function(IQKernelNameQ8H(it.g))
+		must(t, err)
 		grid := quant.GridTable(it.q)
 		tab, _ := d.Alloc(len(grid))
 		must(t, Upload(d, tab, 0, grid))
@@ -44,6 +48,24 @@ func TestIQSpeed(t *testing.T) {
 			must(t, d.Sync())
 			el := time.Since(start) / n
 			t.Logf("%s %dx%d x8: %v (%.0f GB/s)", IQKernelName(it.g), rows, cols, el, float64(8*estr)/el.Seconds()/1e9)
+			start = time.Now()
+			for i := 0; i < n; i++ {
+				must(t, fq.Launch([3]uint32{uint32((rows + 7) / 8), 8, 1}, [3]uint32{256, 1, 1}, 0,
+					wb.Ptr, xb.Ptr, yb.Ptr, tab.Ptr, sgn.Ptr, uint32(rows), uint32(cols), uint64(estr), uint32(0), uint32(0x03020100), uint32(0x07060504)))
+			}
+			must(t, d.Sync())
+			el = time.Since(start) / n
+			t.Logf("%s %dx%d x8: %v (%.0f GB/s)", IQKernelNameQ8(it.g), rows, cols, el, float64(8*estr)/el.Seconds()/1e9)
+			if cols <= 512 {
+				start = time.Now()
+				for i := 0; i < n; i++ {
+					must(t, fh.Launch([3]uint32{uint32((rows + 15) / 16), 8, 1}, [3]uint32{256, 1, 1}, 0,
+						wb.Ptr, xb.Ptr, yb.Ptr, tab.Ptr, sgn.Ptr, uint32(rows), uint32(cols), uint64(estr), uint32(0), uint32(0x03020100), uint32(0x07060504)))
+				}
+				must(t, d.Sync())
+				el = time.Since(start) / n
+				t.Logf("%s %dx%d x8: %v (%.0f GB/s)", IQKernelNameQ8H(it.g), rows, cols, el, float64(8*estr)/el.Seconds()/1e9)
+			}
 			d.Free(wb)
 			d.Free(xb)
 			d.Free(yb)

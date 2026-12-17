@@ -28,6 +28,8 @@ type gpuBatch struct {
 	ba     *cuda.Buffer // [B][2*nV]
 	co     *cuda.Buffer // [convCh], one token at a time
 	o      *cuda.Buffer // [B][valDim]
+	xq     *cuda.Buffer // the inputs quantized for the integer expert kernels, [B][Q8xBytes(NEmbd)]
+	gq     *cuda.Buffer // the activations quantized, [B][8][Q8xBytes(nff)]
 	gbuf   *cuda.Buffer // experts, [B][8*nff]
 	ubuf   *cuda.Buffer
 	dbuf   *cuda.Buffer // [B][9*NEmbd]: the routed experts' outputs, then the shared expert's
@@ -75,6 +77,7 @@ func (g *GPUBackend) batch() *gpuBatch {
 		qkvz: dev(B * (convCh + valDim)), ba: dev(B * 2 * c.SSMDtRank), co: dev(convCh), o: dev(B * valDim),
 		gbuf: dev(B * 8 * c.NFFExp), ubuf: dev(B * 8 * c.NFFExp), dbuf: dev(B * 9 * c.NEmbd),
 		shg: dev(B * nsh), shu: dev(B * nsh),
+		xq: dev((B*cuda.Q8xBytes(c.NEmbd) + 3) / 4), gq: dev((B*8*cuda.Q8xBytes(c.NFFExp) + 3) / 4),
 	}
 	if g.stage != nil {
 		for j := range bt.stage {
@@ -349,6 +352,11 @@ func (g *GPUBackend) MoEBatch(lw *layerWeights, sels [][]int, xs, ys [][]float32
 	bt := g.batch()
 	err := g.Dev.Run(func() error {
 		err := bt.uploadX(xs, cols)
+		q8x := useQ8(ge)
+		vbf := cuda.Q8xBytes(nff)
+		if q8x && err == nil {
+			err = g.quantLocked(bt.x.Ptr, bt.xq.Ptr, cols, nb, cols)
+		}
 		silu := func(a, b uintptr, cnt int) {
 			if err == nil {
 				err = g.siluFn.LaunchLocked([3]uint32{uint32((cnt + 255) / 256), 1, 1}, blk, 0, a, b, uint32(cnt))
@@ -417,10 +425,11 @@ func (g *GPUBackend) MoEBatch(lw *layerWeights, sels [][]int, xs, ys [][]float32
 			}
 			iq := func(ty cuda.IQType, w *cuda.Buffer, estr uint64, xp, yp uintptr, rows, cols, xstr, cnt int, ids0, ids1 uint32) {
 				if err == nil {
-					err = g.iqFn[ty].LaunchLocked([3]uint32{uint32((rows + 7) / 8), uint32(cnt), 1}, blk, 0,
-						w.Ptr, xp, yp, g.iqTab[ty].Ptr, g.sgn.Ptr, uint32(rows), uint32(cols), estr, uint32(xstr), ids0, ids1)
+					err = g.iqLocked(q8x, ty, w, estr, xp, yp, rows, cols, xstr, cnt, ids0, ids1)
 				}
 			}
+			xqp := bt.xq.Ptr + uintptr(t*cuda.Q8xBytes(cols))
+			gqt := bt.gq.Ptr + uintptr(t*8*vbf)
 			experts := func(k0, cnt int) {
 				if cnt == 0 {
 					return
@@ -428,6 +437,17 @@ func (g *GPUBackend) MoEBatch(lw *layerWeights, sels [][]int, xs, ys [][]float32
 				ids0, ids1 := pack(k0, cnt)
 				gp := gb + uintptr(4*k0*nff)
 				up := ub + uintptr(4*k0*nff)
+				if q8x {
+					iq(ge.gt, ge.gate, ge.gs, xqp, gp, nff, cols, 0, cnt, ids0, ids1)
+					iq(ge.ut, ge.up, ge.us, xqp, up, nff, cols, 0, cnt, ids0, ids1)
+					silu(gp, up, cnt*nff)
+					gq := gqt + uintptr(k0*vbf)
+					if err == nil {
+						err = g.quantLocked(gp, gq, nff, cnt, nff)
+					}
+					iq(ge.dt, ge.down, ge.ds, gq, db+uintptr(4*k0*n), n, nff, vbf, cnt, ids0, ids1)
+					return
+				}
 				iq(ge.gt, ge.gate, ge.gs, xp, gp, nff, cols, 0, cnt, ids0, ids1)
 				iq(ge.ut, ge.up, ge.us, xp, up, nff, cols, 0, cnt, ids0, ids1)
 				silu(gp, up, cnt*nff)

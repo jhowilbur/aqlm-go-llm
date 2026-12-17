@@ -40,6 +40,19 @@ func IQKernelName(t IQType) string {
 	return [...]string{"mv_iq2xxs", "mv_iq2xs", "mv_iq2s", "mv_iq3xxs", "mv_q8_0"}[t]
 }
 
+// IQKernelNameQ8 returns the PTX entry name of t's integer kernel, which reads its inputs quantized
+// by quant_q8x (int8 with one float scale per 32, as llama.cpp does) and multiplies with dp4a. Its
+// x parameter is the quantized buffer and xstr counts bytes between the slots' vectors (0: shared).
+func IQKernelNameQ8(t IQType) string { return IQKernelName(t) + "_q8x" }
+
+// IQKernelNameQ8H returns the name of t's integer kernel that gives each row half a warp, for
+// rows of at most 512 weights (16 sub-blocks: a whole warp would leave half its lanes idle). Its
+// grid x is ceil(rows/16).
+func IQKernelNameQ8H(t IQType) string { return IQKernelNameQ8(t) + "_h" }
+
+// Q8xBytes is the size of one vector of n floats quantized by quant_q8x: n int8, then n/32 scales.
+func Q8xBytes(n int) int { return n + n/8 }
+
 // IQBlockBytes is the size of one 256-weight block of t.
 func IQBlockBytes(t IQType) int { return [...]int{66, 74, 82, 98, 34}[t] }
 
@@ -50,9 +63,12 @@ func genIQModule() string {
 	var b strings.Builder
 	b.WriteString(".version 8.0\n.target sm_80\n.address_size 64\n\n")
 	for t := IQ2XXS; t <= IQ3XXS; t++ {
-		b.WriteString(genIQKernel(t))
+		b.WriteString(genIQKernel(t, false, false))
+		b.WriteString(genIQKernel(t, true, false))
+		b.WriteString(genIQKernel(t, true, true))
 	}
 	b.WriteString(genQ80Kernel())
+	b.WriteString(quantQ8xPTX)
 	b.WriteString(siluMulPTX)
 	b.WriteString(wsumPTX)
 	return b.String()
@@ -86,14 +102,51 @@ func group(p *ptxw, lo, hi, sgn string, xoff int, acc string) {
 	}
 }
 
+// groupI emits the integer dot product of 8 grid values (lo, hi: 4 unsigned bytes each) with
+// signs from the low 8 bits of sgn and 8 int8 inputs (qa, qb), accumulating into the s32 iacc.
+// A negative weight's byte g becomes (g ^ 0xff) + 1 = -g; the grid values are at least 4, so no
+// byte carries into the next.
+func groupI(p *ptxw, lo, hi, sgn, qa, qb, iacc string) {
+	for h, src := range []string{lo, hi} {
+		q := qa
+		if h == 1 {
+			q = qb
+		}
+		p.w("bfe.u32 t0, %s, %d, 4;", sgn, 4*h)
+		p.w("mul.lo.u32 t0, t0, 0x204081;") // bit i of the nibble to bit 8i (no overlap, no carry)
+		p.w("and.b32 t0, t0, 0x01010101;")
+		p.w("mul.lo.u32 t1, t0, 255;") // 0xff in each negative byte
+		p.w("xor.b32 t1, t1, %s;", src)
+		p.w("add.u32 t1, t1, t0;")
+		p.w("dp4a.s32.s32 %s, t1, %s, %s;", iacc, q, iacc)
+	}
+}
+
 // ldu16 loads an unaligned-safe u16 at [addr+off] into dst (blocks are only 2-byte aligned).
 func ldu16(p *ptxw, dst, addr string, off int) {
 	p.w("ld.global.nc.u16 %s, [%s+%d];", dst, addr, off)
 }
 
-func genIQKernel(t IQType) string {
+func genIQKernel(t IQType, q8, half bool) string {
 	p := &ptxw{}
 	name := IQKernelName(t)
+	if q8 {
+		name = IQKernelNameQ8(t)
+	}
+	lanes := 32 // per row
+	if half {
+		name = IQKernelNameQ8H(t)
+		lanes = 16
+	}
+	// grp emits group l (0-3) of a sub-block's 8-weight groups into the float accumulator acc, or
+	// with q8 into its integer twin "i"+acc
+	grp := func(lo, hi, sgn string, l int, acc string) {
+		if q8 {
+			groupI(p, lo, hi, sgn, fmt.Sprintf("q%d", 2*l), fmt.Sprintf("q%d", 2*l+1), "i"+acc)
+		} else {
+			group(p, lo, hi, sgn, 32*l, acc)
+		}
+	}
 	bb := IQBlockBytes(t)
 	fmt.Fprintf(&p.b, ".visible .entry %s(.param .u64 p_w, .param .u64 p_x, .param .u64 p_y, .param .u64 p_tab, .param .u64 p_sgn,"+
 		" .param .u32 p_rows, .param .u32 p_cols, .param .u64 p_estr, .param .u32 p_xstr, .param .u32 p_ids0, .param .u32 p_ids1)\n{\n", name)
@@ -101,7 +154,9 @@ func genIQKernel(t IQType) string {
 	p.w(".reg .b32 rows, cols, xstr, ids, slot, eid, tid, warp, lane, row, nsb, sb, blk, ib, t0, t1, t2, sgn, lo, hi, a0, a1, a2, a3, aux, sc, qh, g0, g1;")
 	p.w(".reg .b16 h;")
 	p.w(".reg .b64 w, x, y, tab, sgnt, estr, rowp, bp, xp, xbase, d0, d1, d2;")
-	p.w(".reg .f32 acc, sacc, gacc, gf, d, s, xa, xb, xc, xd, xe, xf, xg, xh, o;")
+	p.w(".reg .f32 acc, sacc, gacc, gf, d, s, xa, xb, xc, xd, xe, xf, xg, xh, o, dx;")
+	p.w(".reg .b32 q0, q1, q2, q3, q4, q5, q6, q7;")
+	p.w(".reg .s32 isacc, igacc;")
 	p.w("ld.param.u64 w, [p_w];")
 	p.w("ld.param.u64 x, [p_x];")
 	p.w("ld.param.u64 y, [p_y];")
@@ -125,10 +180,23 @@ func genIQKernel(t IQType) string {
 	p.w("shr.u32 warp, tid, 5;")
 	p.w("and.b32 lane, tid, 31;")
 	p.w("mov.u32 t0, %%ctaid.x;")
-	p.w("shl.b32 t0, t0, 3;")
-	p.w("add.u32 row, t0, warp;")
-	p.w("setp.ge.u32 pp, row, rows;")
-	p.w("@pp bra DONE;")
+	if half {
+		// lanes 0-15 take row 2*warp, lanes 16-31 row 2*warp+1; a row past the end still runs
+		// the reduction's shuffles (every lane must) but reads nothing and stores nothing
+		p.w("shl.b32 t0, t0, 4;")
+		p.w("shl.b32 t1, warp, 1;")
+		p.w("add.u32 t0, t0, t1;")
+		p.w("shr.u32 t1, lane, 4;")
+		p.w("add.u32 row, t0, t1;")
+		p.w("and.b32 lane, lane, 15;")
+		p.w("setp.ge.u32 pp, row, rows;")
+		p.w("selp.b32 row, 0, row, pp;")
+	} else {
+		p.w("shl.b32 t0, t0, 3;")
+		p.w("add.u32 row, t0, warp;")
+		p.w("setp.ge.u32 pp, row, rows;")
+		p.w("@pp bra DONE;")
+	}
 	// row pointer = w + eid*estr + row*rowBytes
 	p.w("cvt.u64.u32 d0, eid;")
 	p.w("mul.lo.u64 d0, d0, estr;")
@@ -137,13 +205,20 @@ func genIQKernel(t IQType) string {
 	p.w("mul.lo.u32 t0, t0, %d;", bb)
 	p.w("mul.wide.u32 d1, row, t0;")
 	p.w("add.s64 rowp, rowp, d1;")
-	// input base = x + slot*xstr*4
+	// input base = x + slot*xstr*4 (floats), or x + slot*xstr (bytes, quantized inputs)
 	p.w("mul.lo.u32 t0, slot, xstr;")
-	p.w("mul.wide.u32 d1, t0, 4;")
+	if q8 {
+		p.w("cvt.u64.u32 d1, t0;")
+	} else {
+		p.w("mul.wide.u32 d1, t0, 4;")
+	}
 	p.w("add.s64 xbase, x, d1;")
 	p.w("shr.u32 nsb, cols, 5;")
 	p.w("mov.f32 acc, 0f00000000;")
 	p.w("mov.u32 sb, lane;")
+	if half {
+		p.w("selp.b32 sb, nsb, sb, pp;") // a row past the end skips the loop
+	}
 	p.label("LOOP")
 	p.w("setp.ge.u32 pq, sb, nsb;")
 	p.w("@pq bra REDUCE;")
@@ -151,10 +226,27 @@ func genIQKernel(t IQType) string {
 	p.w("and.b32 ib, sb, 7;")
 	p.w("mul.wide.u32 d1, blk, %d;", bb)
 	p.w("add.s64 bp, rowp, d1;")
-	p.w("mul.wide.u32 d1, sb, 128;") // 32 floats per sub-block
-	p.w("add.s64 xp, xbase, d1;")
+	if q8 {
+		// the sub-block's 32 int8 inputs, and their scale at xbase + cols + 4*sb
+		p.w("mul.wide.u32 d1, sb, 32;")
+		p.w("add.s64 xp, xbase, d1;")
+		p.w("ld.global.nc.v4.u32 {q0, q1, q2, q3}, [xp];")
+		p.w("ld.global.nc.v4.u32 {q4, q5, q6, q7}, [xp+16];")
+		p.w("shl.b32 t0, sb, 2;")
+		p.w("add.u32 t0, t0, cols;")
+		p.w("cvt.u64.u32 d1, t0;")
+		p.w("add.s64 d1, xbase, d1;")
+		p.w("ld.global.nc.f32 dx, [d1];")
+		p.w("mov.s32 isacc, 0;")
+	} else {
+		p.w("mul.wide.u32 d1, sb, 128;") // 32 floats per sub-block
+		p.w("add.s64 xp, xbase, d1;")
+	}
 	p.w("ld.global.nc.u16 h, [bp];")
 	p.w("cvt.f32.f16 d, h;")
+	if q8 {
+		p.w("mul.f32 d, d, dx;")
+	}
 	p.w("mov.f32 sacc, 0f00000000;")
 
 	switch t {
@@ -181,7 +273,10 @@ func genIQKernel(t IQType) string {
 			p.w("cvt.u64.u32 d1, t0;")
 			p.w("add.s64 d1, sgnt, d1;")
 			p.w("ld.global.nc.u8 sgn, [d1];")
-			group(p, "lo", "hi", "sgn", 32*l, "sacc")
+			grp("lo", "hi", "sgn", l, "sacc")
+		}
+		if q8 {
+			p.w("cvt.rn.f32.s32 sacc, isacc;")
 		}
 		p.w("shr.u32 t0, aux, 28;")
 		p.w("shl.b32 t0, t0, 1;")
@@ -192,6 +287,7 @@ func genIQKernel(t IQType) string {
 		p.w("fma.rn.f32 acc, sacc, s, acc;")
 	case IQ2XS, IQ2S:
 		p.w("mov.f32 gacc, 0f00000000;")
+		p.w("mov.s32 igacc, 0;")
 		if t == IQ2XS {
 			p.w("mul.wide.u32 d1, ib, 8;")
 			p.w("add.s64 d2, bp, d1;")
@@ -227,8 +323,12 @@ func genIQKernel(t IQType) string {
 				p.w("ld.global.nc.v2.u32 {lo, hi}, [d1];")
 				p.w("ld.global.nc.u8 sgn, [d2+%d];", 34+l)
 			}
-			group(p, "lo", "hi", "sgn", 32*l, "gacc")
+			grp("lo", "hi", "sgn", l, "gacc")
 			if l == 1 || l == 3 {
+				if q8 {
+					p.w("cvt.rn.f32.s32 gacc, igacc;")
+					p.w("mov.s32 igacc, 0;")
+				}
 				if l == 1 {
 					p.w("and.b32 t0, sc, 15;")
 				} else {
@@ -266,7 +366,10 @@ func genIQKernel(t IQType) string {
 			p.w("cvt.u64.u32 d1, t0;")
 			p.w("add.s64 d1, sgnt, d1;")
 			p.w("ld.global.nc.u8 sgn, [d1];")
-			group(p, "lo", "hi", "sgn", 32*l, "sacc")
+			grp("lo", "hi", "sgn", l, "sacc")
+		}
+		if q8 {
+			p.w("cvt.rn.f32.s32 sacc, isacc;")
 		}
 		p.w("shr.u32 t0, aux, 28;")
 		p.w("shl.b32 t0, t0, 1;")
@@ -277,12 +380,15 @@ func genIQKernel(t IQType) string {
 		p.w("fma.rn.f32 acc, sacc, s, acc;")
 	}
 
-	p.w("add.u32 sb, sb, 32;")
+	p.w("add.u32 sb, sb, %d;", lanes)
 	p.w("bra LOOP;")
 	p.label("REDUCE")
-	for _, off := range []int{16, 8, 4, 2, 1} {
+	for off := lanes / 2; off >= 1; off /= 2 {
 		p.w("shfl.sync.bfly.b32 o, acc, %d, 31, 0xffffffff;", off)
 		p.w("add.f32 acc, acc, o;")
+	}
+	if half {
+		p.w("@pp bra DONE;")
 	}
 	p.w("setp.ne.u32 pp, lane, 0;")
 	p.w("@pp bra DONE;")
@@ -461,3 +567,73 @@ func wsumBody() string {
 	}
 	return b.String()
 }
+
+// quant_q8x(x u64, out u64, n u32, nvec u32, xstr u32) quantizes nvec vectors of n floats (vector v
+// at x + 4*v*xstr) to int8 with one scale per 32 (d = max|x|/127, q = round(x/d)), like llama.cpp's
+// q8_1. Vector v goes to out + v*Q8xBytes(n): n int8, then n/32 f32 scales. One warp per 32 floats,
+// 8 warps per block.
+const quantQ8xPTX = `.visible .entry quant_q8x(.param .u64 p_x, .param .u64 p_out, .param .u32 p_n, .param .u32 p_nvec, .param .u32 p_xstr)
+{
+  .reg .pred p, pz;
+  .reg .b32 n, nvec, xstr, nb, gw, v, j, lane, t0, q;
+  .reg .b64 x, out, a, o;
+  .reg .f32 f, m, mo, dd, r;
+  ld.param.u64 x, [p_x];
+  ld.param.u64 out, [p_out];
+  ld.param.u32 n, [p_n];
+  ld.param.u32 nvec, [p_nvec];
+  ld.param.u32 xstr, [p_xstr];
+  mov.u32 t0, %ctaid.x;
+  shl.b32 t0, t0, 3;
+  mov.u32 gw, %tid.x;
+  shr.u32 gw, gw, 5;
+  add.u32 gw, gw, t0;
+  mov.u32 lane, %tid.x;
+  and.b32 lane, lane, 31;
+  shr.u32 nb, n, 5;
+  div.u32 v, gw, nb;
+  setp.ge.u32 p, v, nvec;
+  @p bra DONE;
+  rem.u32 j, gw, nb;
+  mad.lo.u32 t0, v, xstr, lane;
+  shl.b32 q, j, 5;
+  add.u32 t0, t0, q;
+  mul.wide.u32 a, t0, 4;
+  add.s64 a, x, a;
+  ld.global.f32 f, [a];
+  abs.f32 m, f;
+  shfl.sync.bfly.b32 mo, m, 16, 31, 0xffffffff;
+  max.f32 m, m, mo;
+  shfl.sync.bfly.b32 mo, m, 8, 31, 0xffffffff;
+  max.f32 m, m, mo;
+  shfl.sync.bfly.b32 mo, m, 4, 31, 0xffffffff;
+  max.f32 m, m, mo;
+  shfl.sync.bfly.b32 mo, m, 2, 31, 0xffffffff;
+  max.f32 m, m, mo;
+  shfl.sync.bfly.b32 mo, m, 1, 31, 0xffffffff;
+  max.f32 m, m, mo;
+  div.rn.f32 dd, m, 0f42FE0000;
+  setp.eq.f32 pz, m, 0f00000000;
+  div.rn.f32 r, f, dd;
+  cvt.rni.s32.f32 q, r;
+  @pz mov.u32 q, 0;
+  shr.u32 t0, n, 3;
+  add.u32 t0, t0, n;
+  mul.wide.u32 o, v, t0;
+  add.s64 o, out, o;
+  shl.b32 t0, j, 5;
+  add.u32 t0, t0, lane;
+  cvt.u64.u32 a, t0;
+  add.s64 a, o, a;
+  st.global.u8 [a], q;
+  setp.ne.u32 p, lane, 0;
+  @p bra DONE;
+  shl.b32 t0, j, 2;
+  add.u32 t0, t0, n;
+  cvt.u64.u32 a, t0;
+  add.s64 a, o, a;
+  st.global.f32 [a], dd;
+DONE:
+  ret;
+}
+`

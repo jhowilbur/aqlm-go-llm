@@ -50,6 +50,9 @@ func maybeGPU(t *testing.T, m *Model) {
 	if v := os.Getenv("QWEN4_SLOTS"); v != "" {
 		MaxExpertSlots, _ = strconv.Atoi(v)
 	}
+	if os.Getenv("QWEN4_Q8") == "0" {
+		ExpertsQ8 = false
+	}
 	if os.Getenv("QWEN4_UPLOAD") == "0" {
 		UploadMisses = false
 		t.Cleanup(func() { UploadMisses = true })
