@@ -85,8 +85,8 @@ func maybeGPU(t *testing.T, m *Model) {
 		t.Cleanup(func() { ChainDecode = true })
 	}
 	if os.Getenv("QWEN4_NATIVE") == "0" {
-		NativeQ4K = false
-		t.Cleanup(func() { NativeQ4K = true })
+		NativeKQuant = false
+		t.Cleanup(func() { NativeKQuant = true })
 	}
 	if os.Getenv("QWEN4_UPLOAD") == "0" {
 		UploadMisses = false

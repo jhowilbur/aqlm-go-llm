@@ -105,7 +105,7 @@ func (g *GPUBackend) mvB(mt *Mat, nb int, xp uintptr, xstr int, yp uintptr, ystr
 	grid, blk := [3]uint32{uint32((mt.Rows + 7) / 8), 1, 1}, [3]uint32{256, 1, 1}
 	if gm.k != nil {
 		// the same generated kernel for every nb, so a batch gives the decode path's bits
-		return g.fnK[nb].LaunchLocked(grid, blk, 0, gm.k.Ptr, xp, yp, mt.Rows, mt.Cols, uint32(xstr), uint32(ystr))
+		return g.fnK[gm.kt][nb].LaunchLocked(grid, blk, 0, gm.k.Ptr, xp, yp, mt.Rows, mt.Cols, uint32(xstr), uint32(ystr))
 	}
 	if gm.f32 != nil || nb == 1 {
 		for t := 0; t < nb; t++ {

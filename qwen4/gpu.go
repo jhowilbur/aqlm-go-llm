@@ -17,7 +17,7 @@ type GPUBackend struct {
 	Dev   *cuda.Device
 	fn    *cuda.Function
 	fnF32 *cuda.Function
-	fnK   [cuda.MaxMatVecBatch + 1]*cuda.Function // matvec_q4k_bN: native Q4_K weights
+	fnK   [cuda.NumKQ][cuda.MaxMatVecBatch + 1]*cuda.Function // matvec_<kind>_bN: native k-quants
 	mu    sync.Mutex
 	mats  map[*Mat]*gpuMat
 	xbuf  *cuda.Buffer
@@ -489,19 +489,35 @@ func (g *GPUBackend) makeRoom(need int64) bool {
 
 type gpuMat struct {
 	q, s *cuda.Buffer // int8 weights and per-32 scales, or
-	k    *cuda.Buffer // the GGUF Q4_K blocks as they are (half the bytes of int8), or
+	k    *cuda.Buffer // the GGUF k-quant blocks (kt: cuda.KQ4, KQ5 or KQ6), or
+	kt   int
 	f32  *cuda.Buffer // float32 weights (the routers, kept exact)
 }
 
 // quantized reports whether gm is a quantized dense matrix (int8 or native k-quant).
 func (gm *gpuMat) quantized() bool { return gm != nil && (gm.q != nil || gm.k != nil) }
 
-// NativeQ4K keeps the Q4_K matrices in their GGUF format on the GPU instead of re-quantizing them
-// to int8: decode reads half the bytes. Matrices of fewer than 1024 columns stay int8 (with a
-// single 256-weight block per row the native kernel leaves most of each warp idle).
-var NativeQ4K = true
+// NativeKQuant keeps the Q4_K, Q5_K and Q6_K matrices in their GGUF format on the GPU instead of
+// re-quantizing them to int8 (9 bits per weight): decode reads 4.5, 5.5 or 6.6 bits per weight.
+// Matrices of fewer than 1024 columns stay int8 (with a single 256-weight block per row the native
+// kernels leave most of each warp idle).
+var NativeKQuant = true
 
-func nativeQ4K(x *Mat) bool { return NativeQ4K && x.Type == quant.Q4_K && x.Cols >= 1024 }
+// nativeKind is x's native kernel kind, or -1.
+func nativeKind(x *Mat) int {
+	if !NativeKQuant || x.Cols < 1024 || x.Cols%256 != 0 {
+		return -1
+	}
+	switch x.Type {
+	case quant.Q4_K:
+		return cuda.KQ4
+	case quant.Q5_K:
+		return cuda.KQ5
+	case quant.Q6_K:
+		return cuda.KQ6
+	}
+	return -1
+}
 
 // mvLocked queues y = m·x for one token inside Dev.Run, whatever the matrix's device format.
 func (g *GPUBackend) mvLocked(gm *gpuMat, m *Mat, xp, yp uintptr) error {
@@ -510,7 +526,7 @@ func (g *GPUBackend) mvLocked(gm *gpuMat, m *Mat, xp, yp uintptr) error {
 	case gm.f32 != nil:
 		return g.fnF32.LaunchLocked(grid, blk, 0, gm.f32.Ptr, xp, yp, m.Rows, m.Cols)
 	case gm.k != nil:
-		return g.fnK[1].LaunchLocked(grid, blk, 0, gm.k.Ptr, xp, yp, m.Rows, m.Cols, uint32(0), uint32(0))
+		return g.fnK[gm.kt][1].LaunchLocked(grid, blk, 0, gm.k.Ptr, xp, yp, m.Rows, m.Cols, uint32(0), uint32(0))
 	}
 	return g.fn.LaunchLocked(grid, blk, 0, gm.q.Ptr, gm.s.Ptr, xp, yp, m.Rows, m.Cols)
 }
@@ -585,9 +601,11 @@ func EnableGPU(m *Model, budgetMiB int) (*GPUBackend, error) {
 	if err != nil {
 		return nil, err
 	}
-	for nb := 1; nb <= cuda.MaxMatVecBatch; nb++ {
-		if g.fnK[nb], err = modK.Function(cuda.MatVecQ4KName(nb)); err != nil {
-			return nil, err
+	for kind := 0; kind < cuda.NumKQ; kind++ {
+		for nb := 1; nb <= cuda.MaxMatVecBatch; nb++ {
+			if g.fnK[kind][nb], err = modK.Function(cuda.MatVecKName(kind, nb)); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -630,15 +648,16 @@ func EnableGPU(m *Model, budgetMiB int) (*GPUBackend, error) {
 			continue
 		}
 		need := int64(x.Rows*x.Cols) + int64(x.Rows*x.Cols/cuda.Q8Block*4)
-		if nativeQ4K(x) {
+		kind := nativeKind(x)
+		if kind >= 0 {
 			need = int64(len(x.Data))
 		}
 		if g.Bytes+need > budget {
 			continue
 		}
 		var gm *gpuMat
-		if nativeQ4K(x) {
-			gm, err = uploadRaw(dev, x)
+		if kind >= 0 {
+			gm, err = uploadRaw(dev, x, kind)
 		} else {
 			gm, err = uploadQ8(dev, x)
 		}
@@ -703,17 +722,21 @@ func (g *GPUBackend) Coverage(m *Model) (onGPU, total int) {
 	return
 }
 
-// uploadRaw copies x's GGUF blocks to the device unchanged.
-func uploadRaw(dev *cuda.Device, x *Mat) (*gpuMat, error) {
-	b, err := dev.Alloc(len(x.Data))
+// uploadRaw copies x's GGUF blocks to the device for kind's kernel (Q6_K repacked, same size).
+func uploadRaw(dev *cuda.Device, x *Mat, kind int) (*gpuMat, error) {
+	data := x.Data
+	if kind == cuda.KQ6 {
+		data = cuda.RepackQ6K(data, x.Rows, x.Cols)
+	}
+	b, err := dev.Alloc(len(data))
 	if err != nil {
 		return nil, err
 	}
-	if err := cuda.Upload(dev, b, 0, x.Data); err != nil {
+	if err := cuda.Upload(dev, b, 0, data); err != nil {
 		dev.Free(b)
 		return nil, err
 	}
-	return &gpuMat{k: b}, nil
+	return &gpuMat{k: b, kt: kind}, nil
 }
 
 // uploadQ8 dequantizes x on the CPU (in parallel, a slab of rows at a time), re-quantizes it to
