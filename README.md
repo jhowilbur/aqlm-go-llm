@@ -231,6 +231,7 @@ Measured on a Ryzen 5 7500F + RTX 4060 with the unsloth UD-IQ2_XXS file (23.4 GB
 | `-gpu`, chained decode (residual streams stay on the GPU) | ~46 tok/s over 256 tokens (39 unchained, same run) |
 | `-gpu`, chained, k-quant matrices kept in their GGUF format | ~55 tok/s over 256 tokens (46.2 with int8, same run) |
 | `-gpu`, + shared expert overlapped with the host's routing | ~59 tok/s over 256 tokens (55.4 without, same run) |
+| `-gpu`, + full attention on the GPU at every context length | ~62 tok/s over 256 tokens (57.1 with it on the CPU below 512, same run) |
 
 On load, the routed experts' pages are mapped in the background (`MADV_POPULATE_READ`, ~1 s). The
 first copy of an expert out of the file otherwise takes a page fault per 4 KiB: 182 µs instead of 33 µs
@@ -278,6 +279,19 @@ Decode goes from 55.4 to 58.8 tok/s (+6%, three alternating 256-token runs), and
 unchanged bit for bit. A per-kernel timer (`QWEN4_PROF=kernels` in `TestDecodeSpeed`, CUDA events
 around every launch) gives the remaining split: ~15 ms of kernels per token, of which the
 hyper-connection mixers take 3.8 ms, the three big k-quant shapes 4.7 ms and the routed experts 2.4 ms.
+
+**Full attention on the GPU from the first token** (`AttnGPUMin`, now 0). Short contexts used to
+run their attention on the CPU (below 512 positions), which was cheaper before the decode was
+chained. Now that path costs a second sync per full-attention layer, and the GPU wins at every length:
+62.4 against 57.1 tok/s over 256 tokens, 49.3 against 47.9 over 32 (alternating runs). Argmax still
+agrees with llama.cpp on 50 of 50 steps, and prefill still matches decode bit for bit.
+
+**Tried and reverted: two-chunk unrolled int8 kernel and two rows per warp for 256-column
+matrices.** Bit-identical and 30–45% faster when the same matrix is timed in a loop, but no faster
+in decode. In the loop the 2.4 MB hyper-connection matrices stay in the 24 MB L2 cache; in decode they
+come cold from DRAM. There they already run at ~170 GB/s plus the 3–4 µs that every kernel pays to
+start. What is left in the ~15 ms of kernels is mostly that start-up cost over ~1,200 small launches
+per token. Fusing kernels is the next lever, at about 0.1–0.3 ms per fusion.
 
 **Tried and reverted: cross-layer expert prefetch** (commit `efc2e30`). Layer l+1's router applied to
 layer l's FFN input predicts its experts (recall@8 62%, @16 80%, `TestPrefetchAccuracy`), and a

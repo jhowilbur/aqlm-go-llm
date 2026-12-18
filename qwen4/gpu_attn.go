@@ -17,8 +17,9 @@ type attnBackend interface {
 }
 
 // AttnGPUMin is the context length from which full attention runs on the GPU; shorter contexts
-// stay on the CPU, where they are cheap (and match the reference bit for bit).
-var AttnGPUMin = 512
+// stay on the CPU (which matches the CPU reference bit for bit). Since the decode is chained the
+// GPU is faster at every length (+3% decoding 32 tokens, +9% over 256), so it is 0 by default.
+var AttnGPUMin = 0
 
 const attnStageBytes = 8 << 20
 
