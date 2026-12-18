@@ -53,6 +53,10 @@ func maybeGPU(t *testing.T, m *Model) {
 	if v := os.Getenv("QWEN4_SLOTS"); v != "" {
 		MaxExpertSlots, _ = strconv.Atoi(v)
 	}
+	if v, err := strconv.Atoi(os.Getenv("QWEN4_PF")); err == nil {
+		PrefetchK = v
+		t.Cleanup(func() { PrefetchK = 0 })
+	}
 	if os.Getenv("QWEN4_Q8") == "0" {
 		ExpertsQ8 = false
 	}

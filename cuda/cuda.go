@@ -38,6 +38,7 @@ var (
 	cuMemcpyDtoHAsync        func(dst unsafe.Pointer, src uintptr, n uintptr, stream uintptr) result
 	cuStreamSynchronize      func(stream uintptr) result
 	cuMemcpyDtoDAsync        func(dst, src uintptr, n uintptr, stream uintptr) result
+	cuStreamCreate           func(stream *uintptr, flags uint32) result
 	loadOnce                 sync.Once
 	loadErr                  error
 )
@@ -83,6 +84,7 @@ func load() error {
 		reg(&cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2")
 		reg(&cuStreamSynchronize, "cuStreamSynchronize")
 		reg(&cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2")
+		reg(&cuStreamCreate, "cuStreamCreate")
 	})
 	return loadErr
 }
@@ -272,6 +274,30 @@ func CopyDtoHLocked(h *HostBuffer, hoff int, b *Buffer, off, n int) error {
 // CopyDtoDLocked queues a device-to-device copy of n bytes on the default stream.
 func CopyDtoDLocked(dst *Buffer, doff int, src *Buffer, soff, n int) error {
 	return check("cuMemcpyDtoDAsync", cuMemcpyDtoDAsync(dst.Ptr+uintptr(doff), src.Ptr+uintptr(soff), uintptr(n), 0))
+}
+
+// Stream is a CUDA stream other than the default one.
+type Stream uintptr
+
+// NewStream creates a stream that does not synchronize with the default stream, so copies queued
+// on it overlap the kernels of the default stream.
+func (d *Device) NewStream() (Stream, error) {
+	var s uintptr
+	err := d.do(func() error { return check("cuStreamCreate", cuStreamCreate(&s, 1 /* CU_STREAM_NON_BLOCKING */)) })
+	return Stream(s), err
+}
+
+// CopyHtoDStreamLocked queues a copy of n bytes from h (at hoff) to b (at off) on stream s.
+func CopyHtoDStreamLocked(b *Buffer, off int, h *HostBuffer, hoff, n int, s Stream) error {
+	if off+n > b.Size || hoff+n > h.Size {
+		return errors.New("cuda: async upload out of range")
+	}
+	return check("cuMemcpyHtoDAsync", cuMemcpyHtoDAsync(b.Ptr+uintptr(off), unsafe.Add(h.Ptr, hoff), uintptr(n), uintptr(s)))
+}
+
+// SyncStreamLocked waits for stream s.
+func SyncStreamLocked(s Stream) error {
+	return check("cuStreamSynchronize", cuStreamSynchronize(uintptr(s)))
 }
 
 // SyncLocked waits for the default stream.
