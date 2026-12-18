@@ -229,6 +229,16 @@ Measured on a Ryzen 5 7500F + RTX 4060 with the unsloth UD-IQ2_XXS file (23.4 GB
 | `-gpu` (dense weights only, before the expert cache) | ~6–7.5 tok/s |
 | `-gpu` with expert cache (98 slots × 40 layers) | ~30 tok/s over 192 tokens, ~36 tok/s once the cache is warm |
 
+On load, the routed experts' pages are mapped in the background (`MADV_POPULATE_READ`, ~1 s). The
+first copy of an expert out of the file otherwise takes a page fault per 4 KiB: 182 µs instead of 33 µs
+for a 0.8 MB expert. That gives +3% decode (37.4 → 38.5 tok/s, RTX 4060).
+
+**Tried and reverted: cross-layer expert prefetch** (commit `efc2e30`). Layer l+1's router applied to
+layer l's FFN input predicts its experts (recall@8 62%, @16 80%, `TestPrefetchAccuracy`), and a
+16-expert prefetch would catch 71% of the cache misses. Uploading the guesses on a second stream was
+still 6–7% slower on a PCIe 4.0 x8 RTX 4060. Fewer than half of the prefetched experts were then used,
+so the wrong guesses' bus time cost more than the misses saved.
+
 Correctness: `qwen4/model_test.go` replays greedy runs recorded from llama.cpp b13171
 (`qwen4/testdata/oracle.json`, made with `scripts/qwen4_oracle.py`) and checks every next token and its
 log-probability, on the CPU and (with `QWEN4_GPU=6000`) on the GPU:
