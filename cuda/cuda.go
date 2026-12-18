@@ -38,6 +38,10 @@ var (
 	cuMemcpyDtoHAsync        func(dst unsafe.Pointer, src uintptr, n uintptr, stream uintptr) result
 	cuStreamSynchronize      func(stream uintptr) result
 	cuMemcpyDtoDAsync        func(dst, src uintptr, n uintptr, stream uintptr) result
+	cuEventCreate            func(ev *uintptr, flags uint32) result
+	cuEventRecord            func(ev uintptr, stream uintptr) result
+	cuEventSynchronize       func(ev uintptr) result
+	cuEventElapsedTime       func(ms *float32, start, end uintptr) result
 	loadOnce                 sync.Once
 	loadErr                  error
 )
@@ -83,6 +87,10 @@ func load() error {
 		reg(&cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2")
 		reg(&cuStreamSynchronize, "cuStreamSynchronize")
 		reg(&cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2")
+		reg(&cuEventCreate, "cuEventCreate")
+		reg(&cuEventRecord, "cuEventRecord")
+		reg(&cuEventSynchronize, "cuEventSynchronize")
+		reg(&cuEventElapsedTime, "cuEventElapsedTime_v2")
 	})
 	return loadErr
 }
@@ -116,7 +124,27 @@ type Device struct {
 	mu   sync.Mutex
 	ctx  uintptr
 	Name string
+	Runs int64 // calls that took the device lock (each is one host round trip or more)
+
+	// GPUTime, when Profile is set, accumulates the device time of each Run's queued work
+	// (from its first to its last queued operation; makes every Run synchronous).
+	Profile bool
+	GPUTime float64            // milliseconds
+	Label   string             // the caller's name for the next Runs, for GPUBy
+	GPUBy   map[string]float64 // GPUTime by Label
+
+	// KernelProf times every launch on its own (it serializes them): KernelBy sums the device
+	// milliseconds by kernel name and grid width ("name/gridX"), KernelN counts the launches.
+	KernelProf bool
+	KernelBy   map[string]float64
+	KernelN    map[string]int
+	kev        [2]uintptr
+	CallsBy    map[string]int // Runs by Label (when profiling)
+	ev         [2]uintptr
 }
+
+// Launches counts kernel launches (for profiling; not synchronized beyond the device lock).
+var Launches int64
 
 // Open initializes the driver and returns GPU number ordinal.
 func Open(ordinal int) (*Device, error) {
@@ -151,12 +179,33 @@ func Open(ordinal int) (*Device, error) {
 func (d *Device) do(fn func() error) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.Runs++
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := check("cuCtxSetCurrent", cuCtxSetCurrent(d.ctx)); err != nil {
 		return err
 	}
-	return fn()
+	if !d.Profile {
+		return fn()
+	}
+	if d.ev[0] == 0 {
+		cuEventCreate(&d.ev[0], 0)
+		cuEventCreate(&d.ev[1], 0)
+	}
+	cuEventRecord(d.ev[0], 0)
+	err := fn()
+	cuEventRecord(d.ev[1], 0)
+	cuEventSynchronize(d.ev[1])
+	var ms float32
+	if cuEventElapsedTime(&ms, d.ev[0], d.ev[1]) == 0 {
+		d.GPUTime += float64(ms)
+		if d.GPUBy == nil {
+			d.GPUBy, d.CallsBy = map[string]float64{}, map[string]int{}
+		}
+		d.GPUBy[d.Label] += float64(ms)
+		d.CallsBy[d.Label]++
+	}
+	return err
 }
 
 // MemInfo returns free and total device memory in bytes.
@@ -277,6 +326,28 @@ func CopyDtoDLocked(dst *Buffer, doff int, src *Buffer, soff, n int) error {
 // SyncLocked waits for the default stream.
 func SyncLocked() error { return check("cuStreamSynchronize", cuStreamSynchronize(0)) }
 
+// Event marks a point in the default stream, so the host can wait for the work queued before it
+// while later work keeps running.
+type Event struct{ ev uintptr }
+
+// NewEvent makes an event without timing (cheaper to record and wait on).
+func (d *Device) NewEvent() (*Event, error) {
+	e := &Event{}
+	const disableTiming = 2 // CU_EVENT_DISABLE_TIMING
+	if err := d.do(func() error { return check("cuEventCreate", cuEventCreate(&e.ev, disableTiming)) }); err != nil {
+		return nil, err
+	}
+	return e, nil
+}
+
+// RecordLocked marks the current end of the default stream (inside Device.Run).
+func (e *Event) RecordLocked() error { return check("cuEventRecord", cuEventRecord(e.ev, 0)) }
+
+// WaitLocked blocks until the work queued before the last RecordLocked is done (inside Device.Run).
+func (e *Event) WaitLocked() error {
+	return check("cuEventSynchronize", cuEventSynchronize(e.ev))
+}
+
 // Module is compiled PTX.
 type Module struct {
 	d   *Device
@@ -285,8 +356,9 @@ type Module struct {
 
 // Function is a kernel entry point.
 type Function struct {
-	d  *Device
-	fn uintptr
+	d    *Device
+	fn   uintptr
+	name string
 }
 
 // LoadPTX compiles PTX source for the device.
@@ -316,7 +388,7 @@ func (d *Device) LoadPTX(ptx string) (*Module, error) {
 
 // Function looks up a kernel by name.
 func (m *Module) Function(name string) (*Function, error) {
-	f := &Function{d: m.d}
+	f := &Function{d: m.d, name: name}
 	n := cBytes(name)
 	err := m.d.do(func() error { return check("cuModuleGetFunction "+name, cuModuleGetFunction(&f.fn, m.mod, &n[0])) })
 	if err != nil {
@@ -359,8 +431,30 @@ func (f *Function) LaunchLocked(grid, block [3]uint32, shared uint32, args ...an
 		}
 		ptrs[i] = p
 	}
+	Launches++
+	d := f.d
+	if d.KernelProf {
+		if d.kev[0] == 0 {
+			cuEventCreate(&d.kev[0], 0)
+			cuEventCreate(&d.kev[1], 0)
+		}
+		cuEventRecord(d.kev[0], 0)
+	}
 	r := cuLaunchKernel(f.fn, grid[0], grid[1], grid[2], block[0], block[1], block[2], shared, 0, &ptrs[0], 0)
 	runtime.KeepAlive(&vals)
+	if d.KernelProf && r == 0 {
+		cuEventRecord(d.kev[1], 0)
+		cuEventSynchronize(d.kev[1])
+		var ms float32
+		if cuEventElapsedTime(&ms, d.kev[0], d.kev[1]) == 0 {
+			if d.KernelBy == nil {
+				d.KernelBy, d.KernelN = map[string]float64{}, map[string]int{}
+			}
+			k := fmt.Sprintf("%s/%d", f.name, grid[0])
+			d.KernelBy[k] += float64(ms)
+			d.KernelN[k]++
+		}
+	}
 	return check("cuLaunchKernel", r)
 }
 

@@ -153,47 +153,22 @@ func freeSSMState(dev *cuda.Device, ds *gpuSSMState) {
 // LinearAttn implements ssmBackend: projections, conv, delta-rule update, gated norm and the
 // output projection all run on the device, with one host round trip.
 func (g *GPUBackend) LinearAttn(s *State, il int, lw *layerWeights, x, out []float32) bool {
-	if g.ssm == nil || g.model == nil {
-		return false
-	}
-	sw := g.ssm.w[lw]
-	if sw == nil {
+	if g.ssm == nil || g.model == nil || g.ssm.w[lw] == nil {
 		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	m := g.model
-	ds, err := g.ssmState(m, s)
+	ds, err := g.ssmState(g.model, s)
 	if err != nil {
 		panic(fmt.Sprintf("qwen4: GPU ssm state: %v", err))
 	}
-	c := m.Config
-	S, nK, nV := c.SSMState, c.SSMGroups, c.SSMDtRank
-	valDim := S * nV
-	convCh := 2*S*nK + valDim
-	blk := [3]uint32{256, 1, 1}
-	q8 := func(mt *Mat, xp, yp uintptr) {
-		if err == nil {
-			gm := g.mats[mt]
-			err = g.fn.LaunchLocked([3]uint32{uint32((mt.Rows + 7) / 8), 1, 1}, blk, 0, gm.q.Ptr, gm.s.Ptr, xp, yp, mt.Rows, mt.Cols)
-		}
-	}
 	copy(g.xh.F32(), x[:lw.wqkvz.Cols])
-	ss := g.ssm
+	g.Dev.Label = "ssm"
 	err = g.Dev.Run(func() error {
-		err = cuda.CopyHtoDLocked(g.xbuf, 0, g.xh, 0, 4*lw.wqkvz.Cols)
-		q8(lw.wqkvz, g.xbuf.Ptr, ss.qkvz.Ptr)
-		q8(lw.wBetaAlph, g.xbuf.Ptr, ss.ba.Ptr)
+		err := cuda.CopyHtoDLocked(g.xbuf, 0, g.xh, 0, 4*lw.wqkvz.Cols)
 		if err == nil {
-			err = ss.conv.LaunchLocked([3]uint32{uint32((convCh + 255) / 256), 1, 1}, blk, 0,
-				ss.qkvz.Ptr, ds.hist[il].Ptr, sw.conv.Ptr, ss.co.Ptr, uint32(convCh))
+			err = g.queueSSMLocked(ds, il, lw, g.xbuf.Ptr, g.ybuf.Ptr)
 		}
-		if err == nil {
-			err = ss.delta.LaunchLocked([3]uint32{uint32(nV), 1, 1}, [3]uint32{512, 1, 1}, 0,
-				ss.co.Ptr, ss.qkvz.Ptr+uintptr(4*convCh), ss.ba.Ptr, ds.st[il].Ptr, sw.dt.Ptr, sw.a.Ptr, sw.norm.Ptr, ss.o.Ptr,
-				uint32(nK), uint32(nV), c.Eps, float32(1/math.Sqrt(float64(S))))
-		}
-		q8(lw.ssmOut, ss.o.Ptr, g.ybuf.Ptr)
 		if err == nil {
 			err = cuda.CopyDtoHLocked(g.yh, 0, g.ybuf, 0, 4*lw.ssmOut.Rows)
 		}
@@ -207,6 +182,38 @@ func (g *GPUBackend) LinearAttn(s *State, il int, lw *layerWeights, x, out []flo
 	}
 	copy(out[:lw.ssmOut.Rows], g.yh.F32())
 	return true
+}
+
+// queueSSMLocked queues, inside Dev.Run, linear-attention layer il on the input at xp, writing
+// its output at yp (both on the device). ds is the sequence's device state (from ssmState).
+func (g *GPUBackend) queueSSMLocked(ds *gpuSSMState, il int, lw *layerWeights, xp, yp uintptr) error {
+	c := g.model.Config
+	sw := g.ssm.w[lw]
+	S, nK, nV := c.SSMState, c.SSMGroups, c.SSMDtRank
+	valDim := S * nV
+	convCh := 2*S*nK + valDim
+	blk := [3]uint32{256, 1, 1}
+	var err error
+	q8 := func(mt *Mat, xp, yp uintptr) {
+		if err == nil {
+			gm := g.mats[mt]
+			err = g.mvLocked(gm, mt, xp, yp)
+		}
+	}
+	ss := g.ssm
+	q8(lw.wqkvz, xp, ss.qkvz.Ptr)
+	q8(lw.wBetaAlph, xp, ss.ba.Ptr)
+	if err == nil {
+		err = ss.conv.LaunchLocked([3]uint32{uint32((convCh + 255) / 256), 1, 1}, blk, 0,
+			ss.qkvz.Ptr, ds.hist[il].Ptr, sw.conv.Ptr, ss.co.Ptr, uint32(convCh))
+	}
+	if err == nil {
+		err = ss.delta.LaunchLocked([3]uint32{uint32(nV), 1, 1}, [3]uint32{512, 1, 1}, 0,
+			ss.co.Ptr, ss.qkvz.Ptr+uintptr(4*convCh), ss.ba.Ptr, ds.st[il].Ptr, sw.dt.Ptr, sw.a.Ptr, sw.norm.Ptr, ss.o.Ptr,
+			uint32(nK), uint32(nV), c.Eps, float32(1/math.Sqrt(float64(S))))
+	}
+	q8(lw.ssmOut, ss.o.Ptr, yp)
+	return err
 }
 
 // OwnsSSM implements ssmSnapBackend.

@@ -279,6 +279,14 @@ func (t *Tensor) AdviseRandom() error {
 	return advise(t.Data, syscall.MADV_RANDOM)
 }
 
+// Populate maps b's pages, which must lie inside a file mapping, into the page tables now
+// (MADV_POPULATE_READ, Linux 5.14+), reading them from disk if they are not cached. Touching a
+// mapped page for the first time costs a fault per 4 KiB page: copying a cold 0.8 MB expert out
+// of the mapping runs at ~4.6 GB/s instead of ~26 GB/s.
+func Populate(b []byte) error {
+	return advise(b, 22 /* MADV_POPULATE_READ */)
+}
+
 // advise applies madvise to the pages spanned by b, which must lie inside a mapping.
 func advise(b []byte, advice int) error {
 	if len(b) == 0 {

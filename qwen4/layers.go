@@ -90,13 +90,20 @@ func (m *Model) linearAttn(s *State, il int, lw *layerWeights, x, out []float32)
 
 // fullAttn is gated GQA attention with partial NEOX rotary embedding (qwen4exp build_layer_attn).
 func (m *Model) fullAttn(s *State, il int, lw *layerWeights, x, out []float32) {
-	c := m.Config
 	sc := s.scratch
-	D := c.HeadDim
 	m.Backend.MatVec(lw.wq, x, sc.q)
 	m.Backend.MatVec(lw.wk, x, sc.k)
 	m.Backend.MatVec(lw.wv, x, sc.v)
+	o := m.fullAttnCore(s, il, lw)
+	m.Backend.MatVec(lw.wo, o, out)
+}
 
+// fullAttnCore is fullAttn after the projections (in sc.q, sc.k, sc.v): q/k norms, rope, the cache
+// append and the attention. It returns the attention output (scratch).
+func (m *Model) fullAttnCore(s *State, il int, lw *layerWeights) []float32 {
+	c := m.Config
+	sc := s.scratch
+	D := c.HeadDim
 	pos := s.Pos
 	for h := 0; h < c.NHead; h++ {
 		qh := sc.q[h*2*D : h*2*D+D]
@@ -119,7 +126,7 @@ func (m *Model) fullAttn(s *State, il int, lw *layerWeights, x, out []float32) {
 	if ab, ok := m.Backend.(attnBackend); !ok || !ab.Attend(s, il, [][]float32{sc.q}, s.k[il], s.v[il], pos, [][]float32{o}) {
 		m.attend(sc.q, s.k[il], s.v[il], pos+1, o)
 	}
-	m.Backend.MatVec(lw.wo, o, out)
+	return o
 }
 
 // attend computes the gated attention output o of the queries q (with their gates) over the

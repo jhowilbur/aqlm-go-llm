@@ -60,3 +60,54 @@ func TestHCKernels(t *testing.T) {
 		}
 	}
 }
+
+// TestMatVecQ8Act checks that matvec_q8_act equals matvec_q8 followed by hc_act, bit for bit.
+func TestMatVecQ8Act(t *testing.T) {
+	d := openOrSkip(t)
+	mod, _ := d.LoadPTX(MatVecQ8PTX)
+	modH, _ := d.LoadPTX(HCPTX)
+	f1, _ := mod.Function("matvec_q8")
+	fa, err := mod.Function("matvec_q8_act")
+	if err != nil {
+		t.Fatal(err)
+	}
+	act, _ := modH.Function("hc_act")
+	rng := rand.New(rand.NewSource(5))
+	const rows, cols, ns = 260, 8192, 256
+	const sc = float32(0.25)
+	w := make([]float32, rows*cols)
+	for i := range w {
+		w[i] = float32(rng.NormFloat64())
+	}
+	q := make([]int8, rows*cols)
+	s := make([]float32, rows*cols/Q8Block)
+	for r := 0; r < rows; r++ {
+		QuantizeQ8(w[r*cols:(r+1)*cols], q[r*cols:(r+1)*cols], s[r*cols/Q8Block:(r+1)*cols/Q8Block])
+	}
+	x := make([]float32, cols)
+	for i := range x {
+		x[i] = float32(rng.NormFloat64())
+	}
+	bq, _ := d.Alloc(len(q))
+	Upload(d, bq, 0, q)
+	bs, _ := d.Alloc(4 * len(s))
+	Upload(d, bs, 0, s)
+	bx, _ := d.Alloc(4 * cols)
+	Upload(d, bx, 0, x)
+	by, _ := d.Alloc(4 * rows)
+	grid, blk := [3]uint32{(rows + 7) / 8, 1, 1}, [3]uint32{256, 1, 1}
+	f1.Launch(grid, blk, 0, bq.Ptr, bs.Ptr, bx.Ptr, by.Ptr, uint32(rows), uint32(cols))
+	act.Launch([3]uint32{(rows + 255) / 256, 1, 1}, blk, 0, by.Ptr, uint32(rows), uint32(ns), sc)
+	ref := make([]float32, rows)
+	Download(d, by, 0, ref)
+	if err := fa.Launch(grid, blk, 0, bq.Ptr, bs.Ptr, bx.Ptr, by.Ptr, uint32(rows), uint32(cols), uint32(ns), sc); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]float32, rows)
+	Download(d, by, 0, got)
+	for i := range got {
+		if math.Float32bits(got[i]) != math.Float32bits(ref[i]) {
+			t.Fatalf("row %d: fused %v, separate %v", i, got[i], ref[i])
+		}
+	}
+}

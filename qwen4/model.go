@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"aqlm-inference/gguf"
@@ -42,6 +43,9 @@ type Model struct {
 	File    *gguf.File
 	Backend Backend
 	w       *weights
+
+	prefaulted chan struct{} // closed when prefaultExperts is done
+	closing    atomic.Bool
 }
 
 // Load opens a GGUF file (the first part of a split model is enough) and maps its weights.
@@ -65,11 +69,44 @@ func Load(path string) (*Model, error) {
 		return nil, err
 	}
 	c.NVocab = w.output.Rows
-	return &Model{Config: c, File: f, Backend: CPUBackend{}, w: w}, nil
+	m := &Model{Config: c, File: f, Backend: CPUBackend{}, w: w}
+	if PrefaultExperts {
+		m.prefaulted = make(chan struct{})
+		go m.prefaultExperts()
+	}
+	return m, nil
+}
+
+// PrefaultExperts makes Load map the routed experts' pages in the background, so the first copy
+// or read of each expert does not take a page fault per 4 KiB (5x slower than a mapped copy).
+// The pages are the file's cached pages: this takes page tables, not more memory.
+var PrefaultExperts = true
+
+func (m *Model) prefaultExperts() {
+	defer close(m.prefaulted)
+	for il := range m.w.layers {
+		if m.closing.Load() {
+			return
+		}
+		lw := &m.w.layers[il]
+		for _, x := range []*Experts{lw.gateExps, lw.upExps, lw.downExps} {
+			if x != nil {
+				if gguf.Populate(x.Data) != nil {
+					return // an older kernel: the pages fault in on first use, as before
+				}
+			}
+		}
+	}
 }
 
 // Close unmaps the model file.
-func (m *Model) Close() error { return m.File.Close() }
+func (m *Model) Close() error {
+	if m.prefaulted != nil {
+		m.closing.Store(true)
+		<-m.prefaulted
+	}
+	return m.File.Close()
+}
 
 // State is the per-sequence cache: attention KV, linear-attention recurrent and conv states,
 // the PLE conv history and the token history the PLE hash needs.
@@ -213,7 +250,14 @@ func dbg(name string, il int, v []float32) {
 	}
 }
 
+// traceBlock, when set (tests only), sees each layer's mixed attention input (ffn=false) and mixed
+// FFN input (ffn=true) during Forward. x is scratch: copy it to keep it.
+var traceBlock func(il int, ffn bool, x []float32)
+
 func (m *Model) Forward(s *State, token int) []float32 {
+	if cb, ok := m.Backend.(chainBackend); ok && Debug == nil && traceBlock == nil && cb.canChain(s) {
+		return m.forwardChain(s, token, cb)
+	}
 	c := m.Config
 	w := m.w
 	sc := s.scratch
@@ -253,6 +297,9 @@ func (m *Model) Forward(s *State, token int) []float32 {
 
 		inject := m.hcMix(sc, sc.res, lw.hcAttnNorm, lw.hcAttnDownInject, lw.hcAttnUp, sc.cur)
 		dbg("hc_mixed_attn", il, sc.cur)
+		if traceBlock != nil {
+			traceBlock(il, false, sc.cur)
+		}
 		if tm != nil {
 			tick(&tm.HCMix, &last)
 		}
@@ -272,6 +319,9 @@ func (m *Model) Forward(s *State, token int) []float32 {
 
 		inject = m.hcMix(sc, sc.res, lw.hcFFNNorm, lw.hcFFNDownInject, lw.hcFFNUp, sc.cur)
 		dbg("hc_mixed_ffn", il, sc.cur)
+		if traceBlock != nil {
+			traceBlock(il, true, sc.cur)
+		}
 		if tm != nil {
 			tick(&tm.HCMix, &last)
 		}

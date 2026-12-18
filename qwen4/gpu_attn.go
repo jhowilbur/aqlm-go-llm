@@ -17,8 +17,9 @@ type attnBackend interface {
 }
 
 // AttnGPUMin is the context length from which full attention runs on the GPU; shorter contexts
-// stay on the CPU, where they are cheap (and match the reference bit for bit).
-var AttnGPUMin = 512
+// stay on the CPU (which matches the CPU reference bit for bit). Since the decode is chained the
+// GPU is faster at every length (+3% decoding 32 tokens, +9% over 256), so it is 0 by default.
+var AttnGPUMin = 0
 
 const attnStageBytes = 8 << 20
 
@@ -154,6 +155,7 @@ func (g *GPUBackend) Attend(s *State, il int, qs [][]float32, keys, vals []float
 	for j, q := range qs {
 		copy(in[j*qstr:(j+1)*qstr], q[:qstr])
 	}
+	g.Dev.Label = "attn"
 	err := g.Dev.Run(func() error {
 		err := cuda.CopyHtoDLocked(a.q, 0, a.hin, 0, 4*nq*qstr)
 		// the cache rows the device lacks, through the rest of the staging buffer

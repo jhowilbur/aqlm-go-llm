@@ -17,6 +17,8 @@ type GPUBackend struct {
 	Dev   *cuda.Device
 	fn    *cuda.Function
 	fnF32 *cuda.Function
+	fnAct *cuda.Function                                      // matvec_q8_act: int8 matvec + hc_act in one kernel
+	fnK   [cuda.NumKQ][cuda.MaxMatVecBatch + 1]*cuda.Function // matvec_<kind>_bN: native k-quants
 	mu    sync.Mutex
 	mats  map[*Mat]*gpuMat
 	xbuf  *cuda.Buffer
@@ -52,7 +54,8 @@ type GPUBackend struct {
 	Hits, Misses int              // routed-expert lookups found in the GPU caches / not found (uploaded, or run on the CPU)
 	Shrinks      int              // times makeRoom shrank the expert caches
 
-	bat *gpuBatch // scratch of the batched ops (gpu_batch.go)
+	bat   *gpuBatch // scratch of the batched ops (gpu_batch.go)
+	chain *gpuChain // the chained decode (gpu_chain.go), nil when some block is not on the GPU
 }
 
 // ExpertsQ8 runs the i-quant experts with integer (dp4a) kernels on inputs quantized to int8 with
@@ -114,37 +117,31 @@ func iqType(t quant.Type) (cuda.IQType, bool) {
 	return 0, false
 }
 
-// MoE implements moeBackend. Each layer keeps a cache of experts on the GPU; with UploadMisses the
-// experts that miss are copied into slots picked by the cache policy and everything runs on the GPU,
-// otherwise the CPU runs the misses.
-func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []bool, cpu func(miss []int)) bool {
-	ge := g.iq[lw]
-	if ge == nil || len(sel) > 8 {
-		return false
-	}
-	shG, shU, shD := g.mats[lw.gateShexp], g.mats[lw.upShexp], g.mats[lw.downShexp]
-	nff, n := lw.gateExps.Rows, lw.downExps.Rows
-	nsh := lw.gateShexp.Rows
-	// the cache bookkeeping below is shared state: hold the lock for all of it
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	ge.stats.use(sel)
+// moePlan is where one token's selected experts run: order[k] is the position in sel of the k-th
+// expert computed on the GPU (the hits, then the misses brought into the cache), slots[k] its cache
+// slot; miss lists the experts left to the CPU.
+type moePlan struct {
+	order, slots [8]int
+	nh, nGPU     int
+	miss         []int
+	shared       bool // the shared expert is already queued (queueSharedLocked)
+}
 
-	// order[k] is the position in sel of the k-th expert computed on the GPU: the hits, then the
-	// misses brought into the cache; slots[k] is its cache slot
-	var order, slots [8]int
-	var miss []int
-	nh := 0
+// planMoE looks sel up in lw's cache and, with UploadMisses, assigns slots to the misses (the
+// caller holds g.mu). onDev[i] reports whether sel[i] runs on the GPU.
+func (g *GPUBackend) planMoE(ge *gpuExperts, sel []int, onDev []bool) moePlan {
+	var p moePlan
+	ge.stats.use(sel)
 	for i, e := range sel {
 		if sl := ge.slotOf[e]; sl >= 0 {
-			order[nh], slots[nh] = i, int(sl)
-			nh++
+			p.order[p.nh], p.slots[p.nh] = i, int(sl)
+			p.nh++
 			onDev[i] = true
 		} else {
 			onDev[i] = false
 		}
 	}
-	nGPU := nh
+	p.nGPU = p.nh
 	if UploadMisses {
 		for i, e := range sel {
 			if onDev[i] {
@@ -152,7 +149,7 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 			}
 			sl := ge.stats.victim(ge.expOf)
 			if sl < 0 {
-				miss = append(miss, e)
+				p.miss = append(p.miss, e)
 				continue
 			}
 			if old := ge.expOf[sl]; old >= 0 {
@@ -160,30 +157,55 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 			}
 			ge.slotOf[e] = int16(sl)
 			ge.expOf[sl] = int16(e)
-			order[nGPU], slots[nGPU] = i, sl
-			nGPU++
+			p.order[p.nGPU], p.slots[p.nGPU] = i, sl
+			p.nGPU++
 			onDev[i] = true
 		}
 	} else {
 		for i, e := range sel {
 			if !onDev[i] {
-				miss = append(miss, e)
+				p.miss = append(p.miss, e)
 			}
 		}
 	}
-	g.Hits += nh
-	g.Misses += len(sel) - nh
-	g.Swaps += nGPU - nh
+	g.Hits += p.nh
+	g.Misses += len(sel) - p.nh
+	g.Swaps += p.nGPU - p.nh
+	return p
+}
+
+// queueMoELocked queues, inside Dev.Run, the GPU part of plan p on the input at xp (on the device):
+// the hits and the shared expert first, then the misses' uploads (staged by the CPU meanwhile) and
+// the misses. Expert k's output lands at dbuf row k, the shared expert's at row 8.
+// queueSharedLocked queues the shared expert on the input at xp (on the device): its output lands
+// in dbuf row 8.
+func (g *GPUBackend) queueSharedLocked(lw *layerWeights, xp uintptr) error {
+	shG, shU, shD := g.mats[lw.gateShexp], g.mats[lw.upShexp], g.mats[lw.downShexp]
+	n, nsh := lw.downExps.Rows, lw.gateShexp.Rows
+	err := g.mvLocked(shG, lw.gateShexp, xp, g.shg.Ptr)
+	if err == nil {
+		err = g.mvLocked(shU, lw.upShexp, xp, g.shu.Ptr)
+	}
+	if err == nil {
+		err = g.siluFn.LaunchLocked([3]uint32{uint32((nsh + 255) / 256), 1, 1}, [3]uint32{256, 1, 1}, 0, g.shg.Ptr, g.shu.Ptr, uint32(nsh))
+	}
+	if err == nil {
+		err = g.mvLocked(shD, lw.downShexp, g.shg.Ptr, g.dbuf.Ptr+uintptr(8*n*4))
+	}
+	return err
+}
+
+func (g *GPUBackend) queueMoELocked(lw *layerWeights, ge *gpuExperts, sel []int, p *moePlan, xp uintptr) error {
+	nff, n := lw.gateExps.Rows, lw.downExps.Rows
 	blk := [3]uint32{256, 1, 1}
 	cols := lw.gateExps.Cols
-	copy(g.xh.F32(), x[:cols])
 	var err error
 	pack := func(k0, cnt int) (ids0, ids1 uint32) {
 		for j := 0; j < cnt; j++ {
 			if j < 4 {
-				ids0 |= uint32(slots[k0+j]) << (8 * j)
+				ids0 |= uint32(p.slots[k0+j]) << (8 * j)
 			} else {
-				ids1 |= uint32(slots[k0+j]) << (8 * (j - 4))
+				ids1 |= uint32(p.slots[k0+j]) << (8 * (j - 4))
 			}
 		}
 		return
@@ -193,11 +215,6 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 	iq := func(t cuda.IQType, w *cuda.Buffer, estr uint64, xp, yp uintptr, rows, cols, xstr, cnt int, ids0, ids1 uint32) {
 		if err == nil {
 			err = g.iqLocked(q8x, t, w, estr, xp, yp, rows, cols, xstr, cnt, ids0, ids1)
-		}
-	}
-	q8 := func(gm *gpuMat, m *Mat, xp, yp uintptr) {
-		if err == nil {
-			err = g.fn.LaunchLocked([3]uint32{uint32((m.Rows + 7) / 8), 1, 1}, blk, 0, gm.q.Ptr, gm.s.Ptr, xp, yp, m.Rows, m.Cols)
 		}
 	}
 	silu := func(a, b uintptr, cnt int) {
@@ -224,61 +241,83 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 			iq(ge.dt, ge.down, ge.ds, gq, g.dbuf.Ptr+uintptr(4*k0*n), n, nff, vbf, cnt, ids0, ids1)
 			return
 		}
-		iq(ge.gt, ge.gate, ge.gs, g.xbuf.Ptr, gp, nff, cols, 0, cnt, ids0, ids1)
-		iq(ge.ut, ge.up, ge.us, g.xbuf.Ptr, up, nff, cols, 0, cnt, ids0, ids1)
+		iq(ge.gt, ge.gate, ge.gs, xp, gp, nff, cols, 0, cnt, ids0, ids1)
+		iq(ge.ut, ge.up, ge.us, xp, up, nff, cols, 0, cnt, ids0, ids1)
 		silu(gp, up, cnt*nff)
 		// down reads expert k's activations at gbuf[k*nff]: the kernel's input stride
 		iq(ge.dt, ge.down, ge.ds, gp, g.dbuf.Ptr+uintptr(4*k0*n), n, nff, nff, cnt, ids0, ids1)
 	}
-	rerr := g.Dev.Run(func() error {
-		err = cuda.CopyHtoDLocked(g.xbuf, 0, g.xh, 0, 4*cols)
-		if q8x && err == nil {
-			err = g.quantLocked(g.xbuf.Ptr, g.xq.Ptr, cols, 1, cols)
+	if q8x {
+		err = g.quantLocked(xp, g.xq.Ptr, cols, 1, cols)
+	}
+	// the hits and the shared expert run while the CPU stages the misses
+	experts(0, p.nh)
+	if !p.shared && err == nil {
+		err = g.queueSharedLocked(lw, xp)
+	}
+	if p.nGPU > p.nh {
+		stg := g.stage
+		if ge.stage != nil {
+			stg = ge.stage
 		}
-		// the hits and the shared expert run while the CPU stages the misses
-		experts(0, nh)
-		q8(shG, lw.gateShexp, g.xbuf.Ptr, g.shg.Ptr)
-		q8(shU, lw.upShexp, g.xbuf.Ptr, g.shu.Ptr)
-		silu(g.shg.Ptr, g.shu.Ptr, nsh)
-		q8(shD, lw.downShexp, g.shg.Ptr, g.dbuf.Ptr+uintptr(8*n*4))
-		if nGPU > nh {
-			stg := g.stage
-			if ge.stage != nil {
-				stg = ge.stage
+		stage := stg.Bytes()
+		off := 0
+		up := func(buf *cuda.Buffer, x *Experts, str uint64, e, sl int) {
+			src := x.Data[e*x.perExpt : (e+1)*x.perExpt]
+			copy(stage[off:], src)
+			if err == nil {
+				err = cuda.CopyHtoDLocked(buf, sl*int(str), stg, off, len(src))
 			}
-			stage := stg.Bytes()
-			off := 0
-			up := func(buf *cuda.Buffer, x *Experts, str uint64, e, sl int) {
-				src := x.Data[e*x.perExpt : (e+1)*x.perExpt]
-				copy(stage[off:], src)
-				if err == nil {
-					err = cuda.CopyHtoDLocked(buf, sl*int(str), stg, off, len(src))
-				}
-				off += len(src)
-			}
-			for k := nh; k < nGPU; k++ {
-				e, sl := sel[order[k]], slots[k]
-				up(ge.gate, lw.gateExps, ge.gs, e, sl)
-				up(ge.up, lw.upExps, ge.us, e, sl)
-				up(ge.down, lw.downExps, ge.ds, e, sl)
-			}
-			experts(nh, nGPU-nh)
+			off += len(src)
+		}
+		for k := p.nh; k < p.nGPU; k++ {
+			e, sl := sel[p.order[k]], p.slots[k]
+			up(ge.gate, lw.gateExps, ge.gs, e, sl)
+			up(ge.up, lw.upExps, ge.us, e, sl)
+			up(ge.down, lw.downExps, ge.ds, e, sl)
+		}
+		experts(p.nh, p.nGPU-p.nh)
+	}
+	return err
+}
+
+// MoE implements moeBackend. Each layer keeps a cache of experts on the GPU; with UploadMisses the
+// experts that miss are copied into slots picked by the cache policy and everything runs on the GPU,
+// otherwise the CPU runs the misses.
+func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []bool, cpu func(miss []int)) bool {
+	ge := g.iq[lw]
+	if ge == nil || len(sel) > 8 {
+		return false
+	}
+	n := lw.downExps.Rows
+	cols := lw.gateExps.Cols
+	// the cache bookkeeping below is shared state: hold the lock for all of it
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	p := g.planMoE(ge, sel, onDev)
+	copy(g.xh.F32(), x[:cols])
+	g.Dev.Label = "moe"
+	rerr := g.Dev.Run(func() error {
+		err := cuda.CopyHtoDLocked(g.xbuf, 0, g.xh, 0, 4*cols)
+		if err == nil {
+			err = g.queueMoELocked(lw, ge, sel, &p, g.xbuf.Ptr)
 		}
 		if err == nil {
 			err = cuda.CopyDtoHLocked(g.yh, 0, g.dbuf, 0, 4*9*n)
 		}
 		return err
 	})
-	cpu(miss)
+	cpu(p.miss)
 	if rerr == nil {
+		g.Dev.Label = "moe-sync"
 		rerr = g.Dev.Run(cuda.SyncLocked)
 	}
 	if rerr != nil {
 		panic(fmt.Sprintf("qwen4: GPU MoE %s: %v", lw.gateExps.Name, rerr))
 	}
 	host := g.yh.F32()
-	for k := 0; k < nGPU; k++ {
-		i := order[k]
+	for k := 0; k < p.nGPU; k++ {
+		i := p.order[k]
 		copy(ys[i*n:(i+1)*n], host[k*n:(k+1)*n])
 	}
 	copy(ys[len(sel)*n:(len(sel)+1)*n], host[8*n:9*n])
@@ -462,7 +501,46 @@ func (g *GPUBackend) makeRoom(need int64) bool {
 
 type gpuMat struct {
 	q, s *cuda.Buffer // int8 weights and per-32 scales, or
+	k    *cuda.Buffer // the GGUF k-quant blocks (kt: cuda.KQ4, KQ5 or KQ6), or
+	kt   int
 	f32  *cuda.Buffer // float32 weights (the routers, kept exact)
+}
+
+// quantized reports whether gm is a quantized dense matrix (int8 or native k-quant).
+func (gm *gpuMat) quantized() bool { return gm != nil && (gm.q != nil || gm.k != nil) }
+
+// NativeKQuant keeps the Q4_K, Q5_K and Q6_K matrices in their GGUF format on the GPU instead of
+// re-quantizing them to int8 (9 bits per weight): decode reads 4.5, 5.5 or 6.6 bits per weight.
+// Matrices of fewer than 1024 columns stay int8 (with a single 256-weight block per row the native
+// kernels leave most of each warp idle).
+var NativeKQuant = true
+
+// nativeKind is x's native kernel kind, or -1.
+func nativeKind(x *Mat) int {
+	if !NativeKQuant || x.Cols < 1024 || x.Cols%256 != 0 {
+		return -1
+	}
+	switch x.Type {
+	case quant.Q4_K:
+		return cuda.KQ4
+	case quant.Q5_K:
+		return cuda.KQ5
+	case quant.Q6_K:
+		return cuda.KQ6
+	}
+	return -1
+}
+
+// mvLocked queues y = m·x for one token inside Dev.Run, whatever the matrix's device format.
+func (g *GPUBackend) mvLocked(gm *gpuMat, m *Mat, xp, yp uintptr) error {
+	grid, blk := [3]uint32{uint32((m.Rows + 7) / 8), 1, 1}, [3]uint32{256, 1, 1}
+	switch {
+	case gm.f32 != nil:
+		return g.fnF32.LaunchLocked(grid, blk, 0, gm.f32.Ptr, xp, yp, m.Rows, m.Cols)
+	case gm.k != nil:
+		return g.fnK[gm.kt][1].LaunchLocked(grid, blk, 0, gm.k.Ptr, xp, yp, m.Rows, m.Cols, uint32(0), uint32(0))
+	}
+	return g.fn.LaunchLocked(grid, blk, 0, gm.q.Ptr, gm.s.Ptr, xp, yp, m.Rows, m.Cols)
 }
 
 // MatVec implements Backend.
@@ -476,18 +554,12 @@ func (g *GPUBackend) MatVec(m *Mat, x, out []float32) {
 	defer g.mu.Unlock()
 	xh, yh := g.xh.F32(), g.yh.F32()
 	copy(xh, x[:m.Cols])
+	g.Dev.Label = matVecLabel(m)
 	err := g.Dev.Run(func() error {
 		if err := cuda.CopyHtoDLocked(g.xbuf, 0, g.xh, 0, 4*m.Cols); err != nil {
 			return err
 		}
-		grid, blk := [3]uint32{uint32((m.Rows + 7) / 8), 1, 1}, [3]uint32{256, 1, 1}
-		var err error
-		if gm.f32 != nil {
-			err = g.fnF32.LaunchLocked(grid, blk, 0, gm.f32.Ptr, g.xbuf.Ptr, g.ybuf.Ptr, m.Rows, m.Cols)
-		} else {
-			err = g.fn.LaunchLocked(grid, blk, 0, gm.q.Ptr, gm.s.Ptr, g.xbuf.Ptr, g.ybuf.Ptr, m.Rows, m.Cols)
-		}
-		if err != nil {
+		if err := g.mvLocked(gm, m, g.xbuf.Ptr, g.ybuf.Ptr); err != nil {
 			return err
 		}
 		if err := cuda.CopyDtoHLocked(g.yh, 0, g.ybuf, 0, 4*m.Rows); err != nil {
@@ -537,6 +609,20 @@ func EnableGPU(m *Model, budgetMiB int) (*GPUBackend, error) {
 		return nil, err
 	}
 	g := &GPUBackend{Dev: dev, fn: fn, mats: map[*Mat]*gpuMat{}}
+	if g.fnAct, err = mod.Function("matvec_q8_act"); err != nil {
+		return nil, err
+	}
+	modK, err := dev.LoadPTX(cuda.KQuantPTX)
+	if err != nil {
+		return nil, err
+	}
+	for kind := 0; kind < cuda.NumKQ; kind++ {
+		for nb := 1; nb <= cuda.MaxMatVecBatch; nb++ {
+			if g.fnK[kind][nb], err = modK.Function(cuda.MatVecKName(kind, nb)); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	mats := m.w.denseMats()
 	maxCols, maxRows := 0, 0
@@ -577,10 +663,19 @@ func EnableGPU(m *Model, budgetMiB int) (*GPUBackend, error) {
 			continue
 		}
 		need := int64(x.Rows*x.Cols) + int64(x.Rows*x.Cols/cuda.Q8Block*4)
+		kind := nativeKind(x)
+		if kind >= 0 {
+			need = int64(len(x.Data))
+		}
 		if g.Bytes+need > budget {
 			continue
 		}
-		gm, err := uploadQ8(dev, x)
+		var gm *gpuMat
+		if kind >= 0 {
+			gm, err = uploadRaw(dev, x, kind)
+		} else {
+			gm, err = uploadQ8(dev, x)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("upload %s: %w", x.Name, err)
 		}
@@ -624,6 +719,9 @@ func EnableGPU(m *Model, budgetMiB int) (*GPUBackend, error) {
 	if err := g.enableExperts(m, 400); err != nil {
 		return nil, fmt.Errorf("experts: %w", err)
 	}
+	if err := g.enableChain(m); err != nil {
+		return nil, fmt.Errorf("chained decode: %w", err)
+	}
 	m.Backend = g
 	return g, nil
 }
@@ -637,6 +735,23 @@ func (g *GPUBackend) Coverage(m *Model) (onGPU, total int) {
 		}
 	}
 	return
+}
+
+// uploadRaw copies x's GGUF blocks to the device for kind's kernel (Q6_K repacked, same size).
+func uploadRaw(dev *cuda.Device, x *Mat, kind int) (*gpuMat, error) {
+	data := x.Data
+	if kind == cuda.KQ6 {
+		data = cuda.RepackQ6K(data, x.Rows, x.Cols)
+	}
+	b, err := dev.Alloc(len(data))
+	if err != nil {
+		return nil, err
+	}
+	if err := cuda.Upload(dev, b, 0, data); err != nil {
+		dev.Free(b)
+		return nil, err
+	}
+	return &gpuMat{k: b, kt: kind}, nil
 }
 
 // uploadQ8 dequantizes x on the CPU (in parallel, a slab of rows at a time), re-quantizes it to
@@ -681,4 +796,15 @@ func uploadQ8(dev *cuda.Device, x *Mat) (*gpuMat, error) {
 		}
 	}
 	return &gpuMat{q: qb, s: sb}, nil
+}
+
+// matVecLabel names m's kind for the device profile.
+func matVecLabel(m *Mat) string {
+	if m.Type == quant.F32 {
+		return "mv-f32"
+	}
+	if m.Rows > 100000 {
+		return "mv-head"
+	}
+	return "mv"
 }
