@@ -213,6 +213,10 @@ func dbg(name string, il int, v []float32) {
 	}
 }
 
+// traceBlock, when set (tests only), sees each layer's mixed attention input (ffn=false) and mixed
+// FFN input (ffn=true) during Forward. x is scratch: copy it to keep it.
+var traceBlock func(il int, ffn bool, x []float32)
+
 func (m *Model) Forward(s *State, token int) []float32 {
 	c := m.Config
 	w := m.w
@@ -253,6 +257,9 @@ func (m *Model) Forward(s *State, token int) []float32 {
 
 		inject := m.hcMix(sc, sc.res, lw.hcAttnNorm, lw.hcAttnDownInject, lw.hcAttnUp, sc.cur)
 		dbg("hc_mixed_attn", il, sc.cur)
+		if traceBlock != nil {
+			traceBlock(il, false, sc.cur)
+		}
 		if tm != nil {
 			tick(&tm.HCMix, &last)
 		}
@@ -272,6 +279,9 @@ func (m *Model) Forward(s *State, token int) []float32 {
 
 		inject = m.hcMix(sc, sc.res, lw.hcFFNNorm, lw.hcFFNDownInject, lw.hcFFNUp, sc.cur)
 		dbg("hc_mixed_ffn", il, sc.cur)
+		if traceBlock != nil {
+			traceBlock(il, true, sc.cur)
+		}
 		if tm != nil {
 			tick(&tm.HCMix, &last)
 		}
