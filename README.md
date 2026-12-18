@@ -176,8 +176,12 @@ Bye!
 ├── Dockerfile           # Multi-stage Docker build
 ├── ARCHITECTURE.md      # Detailed architecture documentation
 ├── *_test.go            # Unit tests and the real-model test
+├── gliner/              # Pure-Go GLiNER zero-shot NER (tokenizer, DeBERTa, span head)
+├── par/                 # Persistent spinning worker pool for parallel loops
+├── cmd/gliner/          # GLiNER command-line tool
 ├── scripts/
-│   └── download_model.py  # Downloads and merges the model weights
+│   ├── download_model.py  # Downloads and merges the model weights
+│   └── gliner_export.py   # Exports GLiNER weights, tokenizer and test oracle
 └── models/
     └── llama-3.2-1b-aqlm/
         ├── model.safetensors
@@ -236,6 +240,49 @@ QWEN4_GPU=6000 QWEN4_SPEED=1 go test ./qwen4 -run 'TestMatchesLlamaCpp|TestDecod
 
 Not implemented yet: the QSA sparse indexer (it selects every token below 2,048 tokens of context, so
 results are exact up to there) and MTP speculative decoding.
+
+## GLiNER zero-shot NER (pure Go)
+
+`gliner/` runs [GLiNER](https://github.com/urchade/GLiNER) `urchade/gliner_small-v2.1`
+(Apache-2.0) with no Python, ONNX or cgo: Unigram tokenizer, DeBERTa-v3 encoder with
+disentangled relative attention, BiLSTM, span head and greedy decoding, all in Go.
+
+```bash
+# one-time export (needs the gliner Python package): writes models/gliner/gliner_small-v2.1
+python scripts/gliner_export.py            # add --oracle to regenerate gliner/testdata
+GOEXPERIMENT=simd go run ./cmd/gliner -labels person,organization,date,location \
+  "Ada Lovelace worked with Charles Babbage in London in 1843."
+```
+
+What makes it fast:
+
+- **Factored span head.** The span MLP `L2·relu(L1·[relu(s_i); relu(e_j)] + b1) + b2` is
+  scored as `u_c·relu(a_i + b_j) + e_c` with `a_i`, `b_j` computed once per word and
+  `u_c = L2ᵀp_c` once per label. It is exact, and the head does ~190× fewer multiply-adds.
+- **Position projections at load.** DeBERTa's `posK`/`posQ` do not depend on the input,
+  so they are computed once per layer when the model loads.
+- **Packed AVX-512 kernels** (`GOEXPERIMENT=simd`, `simd/archsimd`): weights are stored as
+  contiguous `[k][32]` panels, and a 4×32 broadcast kernel uses 8 accumulators (Go
+  allocates 16 vector registers; 6×32 and dot-product kernels spill and run slower).
+  Attention matrices are zero-padded to 32 columns, so there are no scalar tails.
+- **Float32 erf/exp** (rational erf, Cephes exp) vectorised for GELU and softmax.
+- **Persistent worker pool** (`par/`): spinning workers take parallel loops at ~0.3 µs
+  instead of ~0.9 µs for goroutines + WaitGroup.
+
+Checked against the Python package on 9 cases (`gliner/testdata/oracle.json`): token ids
+match exactly, encoder outputs differ by ≤4e-6, logits by ≤6e-5, and every entity
+(text, label, offsets, score ±1e-3) is identical, in both the SIMD and the portable build.
+
+| Ryzen 5 7500F, CPU only | short (23 tokens) | long (204 tokens) |
+|---|---|---|
+| Python GLiNER 0.2.30, torch, best thread count (6) | 27.8 ms | 83.0 ms |
+| Go, `GOEXPERIMENT=simd`, 12 threads | 9.9 ms | 73.7 ms |
+| Go, `GOEXPERIMENT=simd`, 6 threads | 10.0 ms | 83.5 ms |
+
+```bash
+GOEXPERIMENT=simd go test ./gliner/                          # oracle tests (skip without the model)
+GOEXPERIMENT=simd go test -run x -bench Predict ./gliner/    # timings above
+```
 
 ## Performance Notes
 
