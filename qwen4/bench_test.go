@@ -2,6 +2,7 @@ package qwen4
 
 import (
 	"os"
+	"sort"
 
 	"aqlm-inference/cuda"
 	"strconv"
@@ -39,7 +40,31 @@ func TestDecodeSpeed(t *testing.T) {
 				lw.hcAttnUp.Rows, lw.hcAttnUp.Cols, m.w.output.Type)
 		}
 		g.Dev.GPUTime, g.Dev.GPUBy, g.Dev.CallsBy = 0, nil, nil
+		g.Dev.KernelProf = os.Getenv("QWEN4_PROF") == "kernels"
+		g.Dev.KernelBy, g.Dev.KernelN = nil, nil
 		defer func() {
+			if g.Dev.KernelProf {
+				type kt struct {
+					k  string
+					ms float64
+				}
+				var ks []kt
+				var tot float64
+				for k, v := range g.Dev.KernelBy {
+					ks = append(ks, kt{k, v})
+					tot += v
+				}
+				sort.Slice(ks, func(i, j int) bool { return ks[i].ms > ks[j].ms })
+				t.Logf("kernels: %.2f ms per token in all", tot/float64(n))
+				for i, e := range ks {
+					if i == 30 {
+						break
+					}
+					c := g.Dev.KernelN[e.k]
+					t.Logf("  %-26s %6.3f ms per token, %5.1f per token, %6.1f µs each", e.k, e.ms/float64(n), float64(c)/float64(n), 1000*e.ms/float64(c))
+				}
+				g.Dev.KernelProf = false
+			}
 			t.Logf("device calls per token: %.1f, kernel launches per token: %.1f, GPU busy %.2f ms per token",
 				float64(g.Dev.Runs-runs0)/float64(n), float64(cuda.Launches-l0)/float64(n), g.Dev.GPUTime/float64(n))
 			for k, v := range g.Dev.GPUBy {
@@ -83,6 +108,10 @@ func maybeGPU(t *testing.T, m *Model) {
 	if os.Getenv("QWEN4_CHAIN") == "0" {
 		ChainDecode = false
 		t.Cleanup(func() { ChainDecode = true })
+	}
+	if os.Getenv("QWEN4_OVERLAP") == "0" {
+		OverlapShared = false
+		t.Cleanup(func() { OverlapShared = true })
 	}
 	if os.Getenv("QWEN4_NATIVE") == "0" {
 		NativeKQuant = false

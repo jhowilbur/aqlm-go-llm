@@ -230,6 +230,7 @@ Measured on a Ryzen 5 7500F + RTX 4060 with the unsloth UD-IQ2_XXS file (23.4 GB
 | `-gpu` with expert cache (98 slots × 40 layers) | ~30 tok/s over 192 tokens, ~36 tok/s once the cache is warm |
 | `-gpu`, chained decode (residual streams stay on the GPU) | ~46 tok/s over 256 tokens (39 unchained, same run) |
 | `-gpu`, chained, k-quant matrices kept in their GGUF format | ~55 tok/s over 256 tokens (46.2 with int8, same run) |
+| `-gpu`, + shared expert overlapped with the host's routing | ~59 tok/s over 256 tokens (55.4 without, same run) |
 
 On load, the routed experts' pages are mapped in the background (`MADV_POPULATE_READ`, ~1 s). The
 first copy of an expert out of the file otherwise takes a page fault per 4 KiB: 182 µs instead of 33 µs
@@ -255,7 +256,7 @@ than their GGUF k-quants.
 
 **Native k-quants** (`cuda/kquant.go`, on by default, `NativeKQuant`). The Q4_K, Q5_K and Q6_K
 matrices used to be re-quantized to int8 + a scale per 32 (9 bits per weight); now the GPU reads them
-in their GGUF format (4.5, 5.5 and 6.6 bits). Per token that is 1,294 MB instead of 2,200 MB for these
+in their GGUF format (4.5, 5.5 and 6.6 bits). Per token that is about 1,300 MB instead of 2,200 MB for these
 181 matrices, and the ~900 MB of VRAM it frees holds more expert slots (107 per layer instead of 95).
 The kernels decode the blocks on the GPU: eight lanes share a 256-weight block, each lane loads its
 quant bytes in one or two vector loads, builds the 4-, 5- or 6-bit values with word-wide masks and
@@ -267,6 +268,16 @@ three quarters of each warp idle. Batched prefill uses the same generated kernel
 prefill still matches decode bit for bit. Decode goes from 46.2 to 55.4 tok/s (+20%, three alternating
 256-token runs), and the logits get closer to llama.cpp: argmax agrees on 50 of 50 steps, mean
 |Δ logprob| 0.016 (0.017 with int8).
+
+**Shared expert during routing** (`OverlapShared`). The host has to see the router's logits to
+pick the 8 experts and run the expert cache, so every layer waits for them. That wait used to drain
+the GPU: it sat idle while the host did top-8 and planned the cache. Now the logits' readback is
+followed by a CUDA event and the shared expert's kernels (it needs no routing). The host waits on the
+event, not on the whole stream, so the GPU computes the shared expert during the host's routing.
+Decode goes from 55.4 to 58.8 tok/s (+6%, three alternating 256-token runs), and the output is
+unchanged bit for bit. A per-kernel timer (`QWEN4_PROF=kernels` in `TestDecodeSpeed`, CUDA events
+around every launch) gives the remaining split: ~15 ms of kernels per token, of which the
+hyper-connection mixers take 3.8 ms, the three big k-quant shapes 4.7 ms and the routed experts 2.4 ms.
 
 **Tried and reverted: cross-layer expert prefetch** (commit `efc2e30`). Layer l+1's router applied to
 layer l's FFN input predicts its experts (recall@8 62%, @16 80%, `TestPrefetchAccuracy`), and a

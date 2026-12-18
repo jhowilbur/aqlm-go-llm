@@ -123,6 +123,7 @@ type moePlan struct {
 	order, slots [8]int
 	nh, nGPU     int
 	miss         []int
+	shared       bool // the shared expert is already queued (queueSharedLocked)
 }
 
 // planMoE looks sel up in lw's cache and, with UploadMisses, assigns slots to the misses (the
@@ -175,10 +176,26 @@ func (g *GPUBackend) planMoE(ge *gpuExperts, sel []int, onDev []bool) moePlan {
 // queueMoELocked queues, inside Dev.Run, the GPU part of plan p on the input at xp (on the device):
 // the hits and the shared expert first, then the misses' uploads (staged by the CPU meanwhile) and
 // the misses. Expert k's output lands at dbuf row k, the shared expert's at row 8.
-func (g *GPUBackend) queueMoELocked(lw *layerWeights, ge *gpuExperts, sel []int, p *moePlan, xp uintptr) error {
+// queueSharedLocked queues the shared expert on the input at xp (on the device): its output lands
+// in dbuf row 8.
+func (g *GPUBackend) queueSharedLocked(lw *layerWeights, xp uintptr) error {
 	shG, shU, shD := g.mats[lw.gateShexp], g.mats[lw.upShexp], g.mats[lw.downShexp]
+	n, nsh := lw.downExps.Rows, lw.gateShexp.Rows
+	err := g.mvLocked(shG, lw.gateShexp, xp, g.shg.Ptr)
+	if err == nil {
+		err = g.mvLocked(shU, lw.upShexp, xp, g.shu.Ptr)
+	}
+	if err == nil {
+		err = g.siluFn.LaunchLocked([3]uint32{uint32((nsh + 255) / 256), 1, 1}, [3]uint32{256, 1, 1}, 0, g.shg.Ptr, g.shu.Ptr, uint32(nsh))
+	}
+	if err == nil {
+		err = g.mvLocked(shD, lw.downShexp, g.shg.Ptr, g.dbuf.Ptr+uintptr(8*n*4))
+	}
+	return err
+}
+
+func (g *GPUBackend) queueMoELocked(lw *layerWeights, ge *gpuExperts, sel []int, p *moePlan, xp uintptr) error {
 	nff, n := lw.gateExps.Rows, lw.downExps.Rows
-	nsh := lw.gateShexp.Rows
 	blk := [3]uint32{256, 1, 1}
 	cols := lw.gateExps.Cols
 	var err error
@@ -197,11 +214,6 @@ func (g *GPUBackend) queueMoELocked(lw *layerWeights, ge *gpuExperts, sel []int,
 	iq := func(t cuda.IQType, w *cuda.Buffer, estr uint64, xp, yp uintptr, rows, cols, xstr, cnt int, ids0, ids1 uint32) {
 		if err == nil {
 			err = g.iqLocked(q8x, t, w, estr, xp, yp, rows, cols, xstr, cnt, ids0, ids1)
-		}
-	}
-	q8 := func(gm *gpuMat, m *Mat, xp, yp uintptr) {
-		if err == nil {
-			err = g.mvLocked(gm, m, xp, yp)
 		}
 	}
 	silu := func(a, b uintptr, cnt int) {
@@ -239,10 +251,9 @@ func (g *GPUBackend) queueMoELocked(lw *layerWeights, ge *gpuExperts, sel []int,
 	}
 	// the hits and the shared expert run while the CPU stages the misses
 	experts(0, p.nh)
-	q8(shG, lw.gateShexp, xp, g.shg.Ptr)
-	q8(shU, lw.upShexp, xp, g.shu.Ptr)
-	silu(g.shg.Ptr, g.shu.Ptr, nsh)
-	q8(shD, lw.downShexp, g.shg.Ptr, g.dbuf.Ptr+uintptr(8*n*4))
+	if !p.shared && err == nil {
+		err = g.queueSharedLocked(lw, xp)
+	}
 	if p.nGPU > p.nh {
 		stg := g.stage
 		if ge.stage != nil {

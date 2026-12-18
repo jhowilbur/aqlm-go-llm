@@ -13,6 +13,10 @@ import (
 // logits) instead of about seven. False runs every block through its own round trip.
 var ChainDecode = true
 
+// OverlapShared queues the shared expert right after the router readback, so it runs while the
+// host picks the routed experts.
+var OverlapShared = true
+
 // chainBackend is implemented by backends that can run whole layers with the residual streams
 // on their device. All calls but chainRouter, chainGetRes and chainHead only queue work.
 type chainBackend interface {
@@ -40,6 +44,7 @@ type gpuChain struct {
 	res, xn, rlog   *cuda.Buffer
 	resH, rlogH     *cuda.HostBuffer
 	mixH            *cuda.HostBuffer
+	ev              *cuda.Event // after the router readback
 	vecs            map[*float32]*cuda.Buffer // device copies of the norm weights
 }
 
@@ -66,6 +71,9 @@ func (g *GPUBackend) enableChain(m *Model) error {
 		return err
 	}
 	ch := &gpuChain{vecs: map[*float32]*cuda.Buffer{}}
+	if ch.ev, err = g.Dev.NewEvent(); err != nil {
+		return err
+	}
 	if ch.norm, err = mod.Function("hc_norm"); err != nil {
 		return err
 	}
@@ -276,8 +284,21 @@ func (g *GPUBackend) chainRouter(lw *layerWeights, router, x []float32) {
 		if err == nil {
 			err = cuda.CopyDtoHLocked(ch.mixH, 0, g.hc.mix, 0, 4*c.NEmbd)
 		}
+		if !OverlapShared {
+			if err == nil {
+				err = cuda.SyncLocked()
+			}
+			return err
+		}
+		// the shared expert needs no routing: it runs while the host picks the experts
 		if err == nil {
-			err = cuda.SyncLocked()
+			err = ch.ev.RecordLocked()
+		}
+		if err == nil {
+			err = g.queueSharedLocked(lw, g.hc.mix.Ptr)
+		}
+		if err == nil {
+			err = ch.ev.WaitLocked()
 		}
 		return err
 	})
@@ -296,6 +317,7 @@ func (g *GPUBackend) chainMoE(lw *layerWeights, sel []int, wts []float32, sg flo
 	defer g.mu.Unlock()
 	var onDev [8]bool
 	p := g.planMoE(ge, sel, onDev[:len(sel)])
+	p.shared = OverlapShared // then queued by chainRouter
 	if len(p.miss) > 0 {
 		// canChain keeps at least twice the experts per token in every cache, so a victim exists
 		panic(fmt.Sprintf("qwen4: GPU chain: %d experts of %s found no cache slot", len(p.miss), lw.gateExps.Name))
