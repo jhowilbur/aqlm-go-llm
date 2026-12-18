@@ -44,7 +44,7 @@ type gpuChain struct {
 	res, xn, rlog   *cuda.Buffer
 	resH, rlogH     *cuda.HostBuffer
 	mixH            *cuda.HostBuffer
-	ev              *cuda.Event // after the router readback
+	ev              *cuda.Event               // after the router readback
 	vecs            map[*float32]*cuda.Buffer // device copies of the norm weights
 }
 

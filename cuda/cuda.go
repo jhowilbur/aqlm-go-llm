@@ -139,8 +139,8 @@ type Device struct {
 	KernelBy   map[string]float64
 	KernelN    map[string]int
 	kev        [2]uintptr
-	CallsBy map[string]int     // Runs by Label (when profiling)
-	ev      [2]uintptr
+	CallsBy    map[string]int // Runs by Label (when profiling)
+	ev         [2]uintptr
 }
 
 // Launches counts kernel launches (for profiling; not synchronized beyond the device lock).
