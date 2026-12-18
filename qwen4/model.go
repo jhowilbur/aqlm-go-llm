@@ -322,14 +322,7 @@ func (m *Model) Forward(s *State, token int) []float32 {
 		if tm != nil {
 			tick(&tm.HCMix, &last)
 		}
-		pf, _ := be.(prefetcher)
-		if pf != nil && il+1 < c.NLayer {
-			pf.PrefetchNext(&w.layers[il+1])
-		}
 		m.ffn(sc, lw, sc.cur, sc.out)
-		if pf != nil {
-			pf.PrefetchNext(nil)
-		}
 		dbg("ffn_out", il, sc.out)
 		hcCombine(sc.res, sc.out, inject, n)
 		dbg("l_last", il, sc.res)

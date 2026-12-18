@@ -336,9 +336,6 @@ func (g *GPUBackend) MoEBatch(lw *layerWeights, sels [][]int, xs, ys [][]float32
 			return false
 		}
 	}
-	g.mu.Lock()
-	g.waitPrefetch(ge, sels...)
-	g.mu.Unlock()
 	nb := len(sels)
 	nff, n := lw.gateExps.Rows, lw.downExps.Rows
 	nsh := lw.gateShexp.Rows

@@ -32,7 +32,6 @@ type GPUBackend struct {
 
 	// routed experts kept in their GGUF format, per layer
 	iq           map[*layerWeights]*gpuExperts
-	pf           *gpuPrefetch      // cross-layer expert prefetch (prefetch.go)
 	iqFn         [5]*cuda.Function // by cuda.IQType
 	iqFnQ        [4]*cuda.Function // the integer kernels (inputs quantized by quantFn)
 	iqFnQH       [4]*cuda.Function // the same with half a warp per row, for rows of at most 512
@@ -99,7 +98,6 @@ type gpuExperts struct {
 	slotOf         []int16 // expert -> slot, or -1
 	expOf          []int16 // slot -> expert, or -1
 	stats          *expStats
-	pending        *prefetchPending // a prefetch in flight into this cache
 }
 
 func iqType(t quant.Type) (cuda.IQType, bool) {
@@ -130,8 +128,6 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 	// the cache bookkeeping below is shared state: hold the lock for all of it
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.waitPrefetch(ge, sel)
-	nextRouter := g.prefetchRouter()
 	ge.stats.use(sel)
 
 	// order[k] is the position in sel of the k-th expert computed on the GPU: the hits, then the
@@ -245,9 +241,6 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 		q8(shU, lw.upShexp, g.xbuf.Ptr, g.shu.Ptr)
 		silu(g.shg.Ptr, g.shu.Ptr, nsh)
 		q8(shD, lw.downShexp, g.shg.Ptr, g.dbuf.Ptr+uintptr(8*n*4))
-		if nextRouter != nil && err == nil {
-			err = g.launchRouterLocked(nextRouter, g.pf.next.gateInp)
-		}
 		if nGPU > nh {
 			stg := g.stage
 			if ge.stage != nil {
@@ -282,9 +275,6 @@ func (g *GPUBackend) MoE(lw *layerWeights, sel []int, x, ys []float32, onDev []b
 	}
 	if rerr != nil {
 		panic(fmt.Sprintf("qwen4: GPU MoE %s: %v", lw.gateExps.Name, rerr))
-	}
-	if nextRouter != nil {
-		g.issuePrefetch()
 	}
 	host := g.yh.F32()
 	for k := 0; k < nGPU; k++ {
@@ -393,9 +383,6 @@ func (g *GPUBackend) enableExperts(m *Model, reserveMiB int) error {
 	if g.stage, err = dev.AllocHost(8 * maxPer); err != nil {
 		return err
 	}
-	if err := g.enablePrefetch(maxPer); err != nil {
-		return err
-	}
 	g.iq = map[*layerWeights]*gpuExperts{}
 	for _, lw := range layers {
 		gt, _ := iqType(lw.gateExps.Type)
@@ -428,7 +415,6 @@ func (g *GPUBackend) enableExperts(m *Model, reserveMiB int) error {
 // by shrinking the trunk's expert caches. The caches start empty again and refill on demand, so
 // only some speed is lost. It reports whether it freed anything.
 func (g *GPUBackend) makeRoom(need int64) bool {
-	g.drainPrefetch()
 	var per int64
 	var layers []*gpuExperts
 	for _, ge := range g.iq {
