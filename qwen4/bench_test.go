@@ -2,6 +2,8 @@ package qwen4
 
 import (
 	"os"
+
+	"aqlm-inference/cuda"
 	"strconv"
 	"testing"
 	"time"
@@ -23,6 +25,28 @@ func TestDecodeSpeed(t *testing.T) {
 	if os.Getenv("QWEN4_TIMING") != "" {
 		Timing = &Timers{}
 		defer func() { t.Log(Timing); Timing = nil }()
+	}
+	var runs0 int64
+	if g, ok := m.Backend.(*GPUBackend); ok {
+		runs0 = g.Dev.Runs
+		l0 := cuda.Launches
+		g.Dev.Profile = os.Getenv("QWEN4_PROF") != ""
+		if g.Dev.Profile {
+			c := m.Config
+			lw := &m.w.layers[0]
+			t.Logf("dims: embd %d, hc %d x lowrank %d, vocab %d, nff_exp %d, hc down %dx%d up %dx%d, head %v",
+				c.NEmbd, c.HC, c.HCLowRank, c.NVocab, c.NFFExp, lw.hcAttnDownInject.Rows, lw.hcAttnDownInject.Cols,
+				lw.hcAttnUp.Rows, lw.hcAttnUp.Cols, m.w.output.Type)
+		}
+		g.Dev.GPUTime, g.Dev.GPUBy, g.Dev.CallsBy = 0, nil, nil
+		defer func() {
+			t.Logf("device calls per token: %.1f, kernel launches per token: %.1f, GPU busy %.2f ms per token",
+				float64(g.Dev.Runs-runs0)/float64(n), float64(cuda.Launches-l0)/float64(n), g.Dev.GPUTime/float64(n))
+			for k, v := range g.Dev.GPUBy {
+				t.Logf("  GPU %-9s %6.2f ms per token in %5.1f calls", k, v/float64(n), float64(g.Dev.CallsBy[k])/float64(n))
+			}
+			g.Dev.Profile = false
+		}()
 	}
 	start := time.Now()
 	lap := start
@@ -56,6 +80,10 @@ func maybeGPU(t *testing.T, m *Model) {
 	if os.Getenv("QWEN4_Q8") == "0" {
 		ExpertsQ8 = false
 	}
+	if os.Getenv("QWEN4_CHAIN") == "0" {
+		ChainDecode = false
+		t.Cleanup(func() { ChainDecode = true })
+	}
 	if os.Getenv("QWEN4_UPLOAD") == "0" {
 		UploadMisses = false
 		t.Cleanup(func() { UploadMisses = true })
@@ -66,6 +94,7 @@ func maybeGPU(t *testing.T, m *Model) {
 		t.Fatal(err)
 	}
 	on, total := g.Coverage(m)
+	t.Logf("chained decode: %v", g.chain != nil && ChainDecode)
 	t.Logf("GPU %s: %d/%d dense matrices, expert cache %d slots x %d layers, %d MiB, set up in %v",
 		g.Dev.Name, on, total, g.ExpertSlots, g.ExpertLayers, g.Bytes>>20, time.Since(start).Round(time.Millisecond))
 	logGPUStats(t, g)

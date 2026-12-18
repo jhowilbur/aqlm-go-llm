@@ -228,10 +228,29 @@ Measured on a Ryzen 5 7500F + RTX 4060 with the unsloth UD-IQ2_XXS file (23.4 GB
 | CPU only | ~3 tok/s |
 | `-gpu` (dense weights only, before the expert cache) | ~6–7.5 tok/s |
 | `-gpu` with expert cache (98 slots × 40 layers) | ~30 tok/s over 192 tokens, ~36 tok/s once the cache is warm |
+| `-gpu`, chained decode (residual streams stay on the GPU) | ~46 tok/s over 256 tokens (39 unchained, same run) |
 
 On load, the routed experts' pages are mapped in the background (`MADV_POPULATE_READ`, ~1 s). The
 first copy of an expert out of the file otherwise takes a page fault per 4 KiB: 182 µs instead of 33 µs
 for a 0.8 MB expert. That gives +3% decode (37.4 → 38.5 tok/s, RTX 4060).
+
+**Chained decode** (`qwen4/gpu_chain.go`, on by default, `ChainDecode`). Each token used to make 274
+host round trips: every block copied its input up, ran, and copied its output back for the CPU to do
+the norm and the residual update. Now the residual streams stay on the device: the grouped RMS norm,
+the residual combine and the MoE output combine run as kernels (`cuda/chain.go`), and a
+linear-attention layer syncs once, to read the 256 router logits for the CPU's top-8 and the expert
+cache. Full-attention layers sync twice (their attention runs on the CPU at short contexts). That is
+136 device calls per token instead of 274, and decode goes from 38.9 to 46.1 tok/s (+18.6%, three
+alternating 256-token runs). The kernels repeat the host's float32 arithmetic operation for operation
+(its `expf`, no fused multiply-adds, the norm's sum in float64), so the output does not change:
+`TestChainLayers` checks every layer's residual and 40 steps of logits bit for bit against the host
+path, and batched prefill still matches token-by-token decode exactly.
+
+What is left is GPU time: with CUDA events around each call, the device is busy ~20 ms of the ~22 ms
+per token. CUDA graphs would only remove kernel-launch cost, which is now hidden behind the kernels
+(1,200 launches at 2.4 µs each against 16 µs per kernel on average), so they were not built. The next
+lever is bytes: the dense weights are re-quantized to int8 + a scale per 32 (9 bits per weight), more
+than their GGUF k-quants.
 
 **Tried and reverted: cross-layer expert prefetch** (commit `efc2e30`). Layer l+1's router applied to
 layer l's FFN input predicts its experts (recall@8 62%, @16 80%, `TestPrefetchAccuracy`), and a

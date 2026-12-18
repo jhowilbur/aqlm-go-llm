@@ -154,6 +154,7 @@ func (g *GPUBackend) Attend(s *State, il int, qs [][]float32, keys, vals []float
 	for j, q := range qs {
 		copy(in[j*qstr:(j+1)*qstr], q[:qstr])
 	}
+	g.Dev.Label = "attn"
 	err := g.Dev.Run(func() error {
 		err := cuda.CopyHtoDLocked(a.q, 0, a.hin, 0, 4*nq*qstr)
 		// the cache rows the device lacks, through the rest of the staging buffer

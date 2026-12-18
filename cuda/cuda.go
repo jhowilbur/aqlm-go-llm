@@ -38,6 +38,10 @@ var (
 	cuMemcpyDtoHAsync        func(dst unsafe.Pointer, src uintptr, n uintptr, stream uintptr) result
 	cuStreamSynchronize      func(stream uintptr) result
 	cuMemcpyDtoDAsync        func(dst, src uintptr, n uintptr, stream uintptr) result
+	cuEventCreate            func(ev *uintptr, flags uint32) result
+	cuEventRecord            func(ev uintptr, stream uintptr) result
+	cuEventSynchronize       func(ev uintptr) result
+	cuEventElapsedTime       func(ms *float32, start, end uintptr) result
 	loadOnce                 sync.Once
 	loadErr                  error
 )
@@ -83,6 +87,10 @@ func load() error {
 		reg(&cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2")
 		reg(&cuStreamSynchronize, "cuStreamSynchronize")
 		reg(&cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2")
+		reg(&cuEventCreate, "cuEventCreate")
+		reg(&cuEventRecord, "cuEventRecord")
+		reg(&cuEventSynchronize, "cuEventSynchronize")
+		reg(&cuEventElapsedTime, "cuEventElapsedTime_v2")
 	})
 	return loadErr
 }
@@ -116,7 +124,20 @@ type Device struct {
 	mu   sync.Mutex
 	ctx  uintptr
 	Name string
+	Runs int64 // calls that took the device lock (each is one host round trip or more)
+
+	// GPUTime, when Profile is set, accumulates the device time of each Run's queued work
+	// (from its first to its last queued operation; makes every Run synchronous).
+	Profile bool
+	GPUTime float64            // milliseconds
+	Label   string             // the caller's name for the next Runs, for GPUBy
+	GPUBy   map[string]float64 // GPUTime by Label
+	CallsBy map[string]int     // Runs by Label (when profiling)
+	ev      [2]uintptr
 }
+
+// Launches counts kernel launches (for profiling; not synchronized beyond the device lock).
+var Launches int64
 
 // Open initializes the driver and returns GPU number ordinal.
 func Open(ordinal int) (*Device, error) {
@@ -151,12 +172,33 @@ func Open(ordinal int) (*Device, error) {
 func (d *Device) do(fn func() error) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.Runs++
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := check("cuCtxSetCurrent", cuCtxSetCurrent(d.ctx)); err != nil {
 		return err
 	}
-	return fn()
+	if !d.Profile {
+		return fn()
+	}
+	if d.ev[0] == 0 {
+		cuEventCreate(&d.ev[0], 0)
+		cuEventCreate(&d.ev[1], 0)
+	}
+	cuEventRecord(d.ev[0], 0)
+	err := fn()
+	cuEventRecord(d.ev[1], 0)
+	cuEventSynchronize(d.ev[1])
+	var ms float32
+	if cuEventElapsedTime(&ms, d.ev[0], d.ev[1]) == 0 {
+		d.GPUTime += float64(ms)
+		if d.GPUBy == nil {
+			d.GPUBy, d.CallsBy = map[string]float64{}, map[string]int{}
+		}
+		d.GPUBy[d.Label] += float64(ms)
+		d.CallsBy[d.Label]++
+	}
+	return err
 }
 
 // MemInfo returns free and total device memory in bytes.
@@ -359,6 +401,7 @@ func (f *Function) LaunchLocked(grid, block [3]uint32, shared uint32, args ...an
 		}
 		ptrs[i] = p
 	}
+	Launches++
 	r := cuLaunchKernel(f.fn, grid[0], grid[1], grid[2], block[0], block[1], block[2], shared, 0, &ptrs[0], 0)
 	runtime.KeepAlive(&vals)
 	return check("cuLaunchKernel", r)

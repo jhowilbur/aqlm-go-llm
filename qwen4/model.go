@@ -255,6 +255,9 @@ func dbg(name string, il int, v []float32) {
 var traceBlock func(il int, ffn bool, x []float32)
 
 func (m *Model) Forward(s *State, token int) []float32 {
+	if cb, ok := m.Backend.(chainBackend); ok && Debug == nil && traceBlock == nil && cb.canChain(s) {
+		return m.forwardChain(s, token, cb)
+	}
 	c := m.Config
 	w := m.w
 	sc := s.scratch
