@@ -94,9 +94,17 @@ func testModel(t *testing.T, path string) *Model {
 		}
 		return shared.m
 	}
+	if os.Getenv("QWEN4_PREFAULT") == "0" {
+		PrefaultExperts = false
+	}
+	start := time.Now()
 	m, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if m.prefaulted != nil {
+		<-m.prefaulted
+		t.Logf("experts prefaulted %v after load", time.Since(start).Round(time.Millisecond))
 	}
 	maybeGPU(t, m)
 	shared.m, shared.path, shared.x = m, path, nil
