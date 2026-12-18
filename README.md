@@ -291,7 +291,9 @@ matrices.** Bit-identical and 30–45% faster when the same matrix is timed in a
 in decode. In the loop the 2.4 MB hyper-connection matrices stay in the 24 MB L2 cache; in decode they
 come cold from DRAM. There they already run at ~170 GB/s plus the 3–4 µs that every kernel pays to
 start. What is left in the ~15 ms of kernels is mostly that start-up cost over ~1,200 small launches
-per token. Fusing kernels is the next lever, at about 0.1–0.3 ms per fusion.
+per token. Fusing kernels is the next lever, at about 0.1–0.3 ms per fusion. The first fusion
+(`FuseHCAct`): the mixer's down projection now ends with `hc_act`'s own instructions, which saves
+81 launches per token. That is +0.7% (62.2 against 61.7 tok/s), and the output is bit-identical.
 
 **Tried and reverted: cross-layer expert prefetch** (commit `efc2e30`). Layer l+1's router applied to
 layer l's FFN input predicts its experts (recall@8 62%, @16 80%, `TestPrefetchAccuracy`), and a

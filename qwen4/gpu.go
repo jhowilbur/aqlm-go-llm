@@ -17,6 +17,7 @@ type GPUBackend struct {
 	Dev   *cuda.Device
 	fn    *cuda.Function
 	fnF32 *cuda.Function
+	fnAct *cuda.Function                                      // matvec_q8_act: int8 matvec + hc_act in one kernel
 	fnK   [cuda.NumKQ][cuda.MaxMatVecBatch + 1]*cuda.Function // matvec_<kind>_bN: native k-quants
 	mu    sync.Mutex
 	mats  map[*Mat]*gpuMat
@@ -608,6 +609,9 @@ func EnableGPU(m *Model, budgetMiB int) (*GPUBackend, error) {
 		return nil, err
 	}
 	g := &GPUBackend{Dev: dev, fn: fn, mats: map[*Mat]*gpuMat{}}
+	if g.fnAct, err = mod.Function("matvec_q8_act"); err != nil {
+		return nil, err
+	}
 	modK, err := dev.LoadPTX(cuda.KQuantPTX)
 	if err != nil {
 		return nil, err

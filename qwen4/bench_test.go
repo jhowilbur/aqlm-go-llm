@@ -113,6 +113,10 @@ func maybeGPU(t *testing.T, m *Model) {
 		OverlapShared = false
 		t.Cleanup(func() { OverlapShared = true })
 	}
+	if os.Getenv("QWEN4_FUSE") == "0" {
+		FuseHCAct = false
+		t.Cleanup(func() { FuseHCAct = true })
+	}
 	if os.Getenv("QWEN4_NATIVE") == "0" {
 		NativeKQuant = false
 		t.Cleanup(func() { NativeKQuant = true })

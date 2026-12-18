@@ -88,6 +88,9 @@ func (g *GPUBackend) canHC(down, up *Mat) bool {
 	return g.hc != nil && gd.quantized() && gu.quantized()
 }
 
+// FuseHCAct runs the mixer's down projection and its activation as one kernel.
+var FuseHCAct = true
+
 // queueHCLocked queues, inside Dev.Run, the mixer on the normalized streams at xnp (on the device):
 // the mixed input lands in hc.mix (n floats) and the injection logits in hc.lo[lowRank:].
 func (g *GPUBackend) queueHCLocked(xnp uintptr, down, up *Mat, lowRank int, inv float32, n int) error {
@@ -101,9 +104,15 @@ func (g *GPUBackend) queueHCLocked(xnp uintptr, down, up *Mat, lowRank int, inv 
 			err = g.mvLocked(gm, mt, xp, yp)
 		}
 	}
-	q8(gd, down, xnp, h.lo.Ptr)
-	if err == nil {
-		err = h.act.LaunchLocked([3]uint32{uint32((down.Rows + 255) / 256), 1, 1}, blk, 0, h.lo.Ptr, uint32(down.Rows), uint32(lowRank), inv)
+	if gd.q != nil && FuseHCAct {
+		// the down projection and hc_act in one kernel (same bits)
+		err = g.fnAct.LaunchLocked([3]uint32{uint32((down.Rows + 7) / 8), 1, 1}, blk, 0,
+			gd.q.Ptr, gd.s.Ptr, xnp, h.lo.Ptr, down.Rows, down.Cols, uint32(lowRank), inv)
+	} else {
+		q8(gd, down, xnp, h.lo.Ptr)
+		if err == nil {
+			err = h.act.LaunchLocked([3]uint32{uint32((down.Rows + 255) / 256), 1, 1}, blk, 0, h.lo.Ptr, uint32(down.Rows), uint32(lowRank), inv)
+		}
 	}
 	q8(gu, up, h.lo.Ptr, h.gate.Ptr)
 	if err == nil {

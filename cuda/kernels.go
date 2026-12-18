@@ -17,79 +17,102 @@ const Q8Block = 32
 // cols must be a multiple of 32 and the buffers 16-byte aligned.
 var MatVecQ8PTX = genMatVecQ8()
 
+// matvec_q8_act, in the same module, is matvec_q8 followed by hc_act(y, rows, ns, sc) in one kernel
+// (extra parameters ns u32, sc f32), with the same bits.
+
 func genMatVecQ8() string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	w(".version 8.0")
 	w(".target sm_80")
 	w(".address_size 64")
-	w("")
-	w(".visible .entry matvec_q8(.param .u64 p_q, .param .u64 p_s, .param .u64 p_x, .param .u64 p_y, .param .u32 p_rows, .param .u32 p_cols)")
-	w("{")
-	w("  .reg .pred %%p<4>;")
-	w("  .reg .b32 %%r<64>;")
-	w("  .reg .b64 %%rd<24>;")
-	w("  .reg .f32 %%f<64>;")
-	w("  ld.param.u64 %%rd1, [p_q];")
-	w("  ld.param.u64 %%rd2, [p_s];")
-	w("  ld.param.u64 %%rd3, [p_x];")
-	w("  ld.param.u64 %%rd4, [p_y];")
-	w("  ld.param.u32 %%r1, [p_rows];")
-	w("  ld.param.u32 %%r2, [p_cols];")
-	w("  mov.u32 %%r3, %%ctaid.x;")
-	w("  mov.u32 %%r4, %%tid.x;")
-	w("  shr.u32 %%r5, %%r4, 5;")  // warp index in block
-	w("  and.b32 %%r6, %%r4, 31;") // lane
-	w("  shl.b32 %%r7, %%r3, 3;")
-	w("  add.u32 %%r8, %%r7, %%r5;") // row
-	w("  setp.ge.u32 %%p1, %%r8, %%r1;")
-	w("  @%%p1 bra DONE;")
-	w("  shr.u32 %%r9, %%r2, 4;")  // 16-byte chunks per row
-	w("  shr.u32 %%r10, %%r2, 5;") // scale blocks per row
-	w("  mul.wide.u32 %%rd5, %%r8, %%r2;")
-	w("  add.s64 %%rd5, %%rd1, %%rd5;") // q row
-	w("  mul.wide.u32 %%rd6, %%r8, %%r10;")
-	w("  shl.b64 %%rd6, %%rd6, 2;")
-	w("  add.s64 %%rd6, %%rd2, %%rd6;") // scale row
-	w("  mov.f32 %%f1, 0f00000000;")
-	w("  mov.u32 %%r11, %%r6;") // chunk = lane
-	w("LOOP:")
-	w("  setp.ge.u32 %%p2, %%r11, %%r9;")
-	w("  @%%p2 bra REDUCE;")
-	w("  mul.wide.u32 %%rd7, %%r11, 16;")
-	w("  add.s64 %%rd8, %%rd5, %%rd7;")
-	w("  ld.global.nc.v4.u32 {%%r12, %%r13, %%r14, %%r15}, [%%rd8];")
-	w("  mul.wide.u32 %%rd9, %%r11, 64;")
-	w("  add.s64 %%rd10, %%rd3, %%rd9;") // x + chunk*16 floats
-	w("  mov.f32 %%f2, 0f00000000;")
-	for word := 0; word < 4; word++ {
-		w("  ld.global.nc.v4.f32 {%%f3, %%f4, %%f5, %%f6}, [%%rd10+%d];", word*16)
-		for k := 0; k < 4; k++ {
-			w("  bfe.s32 %%r%d, %%r%d, %d, 8;", 20+k, 12+word, 8*k)
-			w("  cvt.rn.f32.s32 %%f%d, %%r%d;", 10+k, 20+k)
-			w("  fma.rn.f32 %%f2, %%f%d, %%f%d, %%f2;", 10+k, 3+k)
+	for _, act := range []bool{false, true} {
+		w("")
+		if act {
+			w(".visible .entry matvec_q8_act(.param .u64 p_q, .param .u64 p_s, .param .u64 p_x, .param .u64 p_y, .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_ns, .param .f32 p_sc)")
+		} else {
+			w(".visible .entry matvec_q8(.param .u64 p_q, .param .u64 p_s, .param .u64 p_x, .param .u64 p_y, .param .u32 p_rows, .param .u32 p_cols)")
 		}
+		w("{")
+		w("  .reg .pred %%p<4>;")
+		w("  .reg .b32 %%r<64>;")
+		w("  .reg .b64 %%rd<24>;")
+		w("  .reg .f32 %%f<64>;")
+		w("  ld.param.u64 %%rd1, [p_q];")
+		w("  ld.param.u64 %%rd2, [p_s];")
+		w("  ld.param.u64 %%rd3, [p_x];")
+		w("  ld.param.u64 %%rd4, [p_y];")
+		w("  ld.param.u32 %%r1, [p_rows];")
+		w("  ld.param.u32 %%r2, [p_cols];")
+		w("  mov.u32 %%r3, %%ctaid.x;")
+		w("  mov.u32 %%r4, %%tid.x;")
+		w("  shr.u32 %%r5, %%r4, 5;")  // warp index in block
+		w("  and.b32 %%r6, %%r4, 31;") // lane
+		w("  shl.b32 %%r7, %%r3, 3;")
+		w("  add.u32 %%r8, %%r7, %%r5;") // row
+		w("  setp.ge.u32 %%p1, %%r8, %%r1;")
+		w("  @%%p1 bra DONE;")
+		w("  shr.u32 %%r9, %%r2, 4;")  // 16-byte chunks per row
+		w("  shr.u32 %%r10, %%r2, 5;") // scale blocks per row
+		w("  mul.wide.u32 %%rd5, %%r8, %%r2;")
+		w("  add.s64 %%rd5, %%rd1, %%rd5;") // q row
+		w("  mul.wide.u32 %%rd6, %%r8, %%r10;")
+		w("  shl.b64 %%rd6, %%rd6, 2;")
+		w("  add.s64 %%rd6, %%rd2, %%rd6;") // scale row
+		w("  mov.f32 %%f1, 0f00000000;")
+		w("  mov.u32 %%r11, %%r6;") // chunk = lane
+		w("LOOP:")
+		w("  setp.ge.u32 %%p2, %%r11, %%r9;")
+		w("  @%%p2 bra REDUCE;")
+		w("  mul.wide.u32 %%rd7, %%r11, 16;")
+		w("  add.s64 %%rd8, %%rd5, %%rd7;")
+		w("  ld.global.nc.v4.u32 {%%r12, %%r13, %%r14, %%r15}, [%%rd8];")
+		w("  mul.wide.u32 %%rd9, %%r11, 64;")
+		w("  add.s64 %%rd10, %%rd3, %%rd9;") // x + chunk*16 floats
+		w("  mov.f32 %%f2, 0f00000000;")
+		for word := 0; word < 4; word++ {
+			w("  ld.global.nc.v4.f32 {%%f3, %%f4, %%f5, %%f6}, [%%rd10+%d];", word*16)
+			for k := 0; k < 4; k++ {
+				w("  bfe.s32 %%r%d, %%r%d, %d, 8;", 20+k, 12+word, 8*k)
+				w("  cvt.rn.f32.s32 %%f%d, %%r%d;", 10+k, 20+k)
+				w("  fma.rn.f32 %%f2, %%f%d, %%f%d, %%f2;", 10+k, 3+k)
+			}
+		}
+		w("  shr.u32 %%r16, %%r11, 1;") // scale block = chunk/2
+		w("  mul.wide.u32 %%rd11, %%r16, 4;")
+		w("  add.s64 %%rd12, %%rd6, %%rd11;")
+		w("  ld.global.nc.f32 %%f7, [%%rd12];")
+		w("  fma.rn.f32 %%f1, %%f7, %%f2, %%f1;")
+		w("  add.u32 %%r11, %%r11, 32;")
+		w("  bra LOOP;")
+		w("REDUCE:")
+		for _, off := range []int{16, 8, 4, 2, 1} {
+			w("  shfl.sync.bfly.b32 %%f8, %%f1, %d, 31, 0xffffffff;", off)
+			w("  add.f32 %%f1, %%f1, %%f8;")
+		}
+		w("  setp.ne.u32 %%p3, %%r6, 0;")
+		w("  @%%p3 bra DONE;")
+		w("  mul.wide.u32 %%rd13, %%r8, 4;")
+		w("  add.s64 %%rd14, %%rd4, %%rd13;")
+		if act {
+			// hc_act's instructions, so the result equals matvec_q8 followed by hc_act bit for bit
+			w("  ld.param.f32 %%f20, [p_sc];")
+			w("  mul.f32 %%f1, %%f1, %%f20;")
+			w("  ld.param.u32 %%r30, [p_ns];")
+			w("  setp.ge.u32 %%p3, %%r8, %%r30;")
+			w("  @%%p3 bra STORE;")
+			w("  mul.f32 %%f21, %%f1, 0fBFB8AA3B;")
+			w("  ex2.approx.f32 %%f21, %%f21;")
+			w("  mov.f32 %%f22, 0f3F800000;")
+			w("  add.f32 %%f21, %%f21, %%f22;")
+			w("  div.rn.f32 %%f1, %%f1, %%f21;")
+			w("STORE:")
+		}
+		w("  st.global.f32 [%%rd14], %%f1;")
+		w("DONE:")
+		w("  ret;")
+		w("}")
 	}
-	w("  shr.u32 %%r16, %%r11, 1;") // scale block = chunk/2
-	w("  mul.wide.u32 %%rd11, %%r16, 4;")
-	w("  add.s64 %%rd12, %%rd6, %%rd11;")
-	w("  ld.global.nc.f32 %%f7, [%%rd12];")
-	w("  fma.rn.f32 %%f1, %%f7, %%f2, %%f1;")
-	w("  add.u32 %%r11, %%r11, 32;")
-	w("  bra LOOP;")
-	w("REDUCE:")
-	for _, off := range []int{16, 8, 4, 2, 1} {
-		w("  shfl.sync.bfly.b32 %%f8, %%f1, %d, 31, 0xffffffff;", off)
-		w("  add.f32 %%f1, %%f1, %%f8;")
-	}
-	w("  setp.ne.u32 %%p3, %%r6, 0;")
-	w("  @%%p3 bra DONE;")
-	w("  mul.wide.u32 %%rd13, %%r8, 4;")
-	w("  add.s64 %%rd14, %%rd4, %%rd13;")
-	w("  st.global.f32 [%%rd14], %%f1;")
-	w("DONE:")
-	w("  ret;")
-	w("}")
 	return b.String()
 }
 
