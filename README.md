@@ -229,6 +229,7 @@ Measured on a Ryzen 5 7500F + RTX 4060 with the unsloth UD-IQ2_XXS file (23.4 GB
 | `-gpu` (dense weights only, before the expert cache) | ~6–7.5 tok/s |
 | `-gpu` with expert cache (98 slots × 40 layers) | ~30 tok/s over 192 tokens, ~36 tok/s once the cache is warm |
 | `-gpu`, chained decode (residual streams stay on the GPU) | ~46 tok/s over 256 tokens (39 unchained, same run) |
+| `-gpu`, chained, Q4_K matrices kept in their GGUF format | ~50 tok/s over 256 tokens (45.7 with int8, same run) |
 
 On load, the routed experts' pages are mapped in the background (`MADV_POPULATE_READ`, ~1 s). The
 first copy of an expert out of the file otherwise takes a page fault per 4 KiB: 182 µs instead of 33 µs
@@ -251,6 +252,16 @@ per token. CUDA graphs would only remove kernel-launch cost, which is now hidden
 (1,200 launches at 2.4 µs each against 16 µs per kernel on average), so they were not built. The next
 lever is bytes: the dense weights are re-quantized to int8 + a scale per 32 (9 bits per weight), more
 than their GGUF k-quants.
+
+**Native Q4_K** (`cuda/kquant.go`, on by default, `NativeQ4K`). The 110 Q4_K matrices were 1,038 MB
+per token as int8 and are 519 MB as GGUF blocks (4.5 bits per weight). The kernel decodes the blocks on
+the GPU: eight lanes share a 256-weight block, each lane reads 16 quant bytes in one load and does
+`d·Σq·x − m·Σx` per 32-weight half, a warp per row. It reaches 180–212 GB/s on the big shapes (66.7 µs
+for 12288×2048, against 112.7 µs as int8). Matrices of 256 columns stay int8: with one block per row
+the kernel leaves three quarters of each warp idle. Batched prefill uses the same generated kernel for
+2–16 tokens, so prefill still matches decode bit for bit. Decode goes from 45.7 to 50.4 tok/s (+10%,
+three alternating 256-token runs). The logits now differ from the int8 path's: against llama.cpp,
+argmax agrees on 49 of 50 steps (the other is a near tie), mean |Δ logprob| 0.019 (0.017 with int8).
 
 **Tried and reverted: cross-layer expert prefetch** (commit `efc2e30`). Layer l+1's router applied to
 layer l's FFN input predicts its experts (recall@8 62%, @16 80%, `TestPrefetchAccuracy`), and a

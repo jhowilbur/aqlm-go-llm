@@ -197,7 +197,7 @@ func (g *GPUBackend) queueSSMLocked(ds *gpuSSMState, il int, lw *layerWeights, x
 	q8 := func(mt *Mat, xp, yp uintptr) {
 		if err == nil {
 			gm := g.mats[mt]
-			err = g.fn.LaunchLocked([3]uint32{uint32((mt.Rows + 7) / 8), 1, 1}, blk, 0, gm.q.Ptr, gm.s.Ptr, xp, yp, mt.Rows, mt.Cols)
+			err = g.mvLocked(gm, mt, xp, yp)
 		}
 	}
 	ss := g.ssm

@@ -103,16 +103,13 @@ func (g *GPUBackend) batch() *gpuBatch {
 func (g *GPUBackend) mvB(mt *Mat, nb int, xp uintptr, xstr int, yp uintptr, ystr int) error {
 	gm := g.mats[mt]
 	grid, blk := [3]uint32{uint32((mt.Rows + 7) / 8), 1, 1}, [3]uint32{256, 1, 1}
+	if gm.k != nil {
+		// the same generated kernel for every nb, so a batch gives the decode path's bits
+		return g.fnK[nb].LaunchLocked(grid, blk, 0, gm.k.Ptr, xp, yp, mt.Rows, mt.Cols, uint32(xstr), uint32(ystr))
+	}
 	if gm.f32 != nil || nb == 1 {
 		for t := 0; t < nb; t++ {
-			xt, yt := xp+uintptr(4*t*xstr), yp+uintptr(4*t*ystr)
-			var err error
-			if gm.f32 != nil {
-				err = g.fnF32.LaunchLocked(grid, blk, 0, gm.f32.Ptr, xt, yt, mt.Rows, mt.Cols)
-			} else {
-				err = g.fn.LaunchLocked(grid, blk, 0, gm.q.Ptr, gm.s.Ptr, xt, yt, mt.Rows, mt.Cols)
-			}
-			if err != nil {
+			if err := g.mvLocked(gm, mt, xp+uintptr(4*t*xstr), yp+uintptr(4*t*ystr)); err != nil {
 				return err
 			}
 		}
@@ -184,7 +181,7 @@ func (g *GPUBackend) MatVecsBatch(mats []*Mat, xs [][]float32, outs [][][]float3
 func (g *GPUBackend) HCMixBatch(xns [][]float32, down, up *Mat, lowRank int, inv float32, mixed, inj [][]float32) bool {
 	h := g.hc
 	gd, gu := g.mats[down], g.mats[up]
-	if h == nil || gd == nil || gu == nil || gd.q == nil || gu.q == nil {
+	if h == nil || !gd.quantized() || !gu.quantized() {
 		return false
 	}
 	nb := len(xns)

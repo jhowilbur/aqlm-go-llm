@@ -85,7 +85,7 @@ func (g *GPUBackend) HCMix(xn []float32, down, up *Mat, lowRank int, inv float32
 
 func (g *GPUBackend) canHC(down, up *Mat) bool {
 	gd, gu := g.mats[down], g.mats[up]
-	return g.hc != nil && gd != nil && gu != nil && gd.q != nil && gu.q != nil
+	return g.hc != nil && gd.quantized() && gu.quantized()
 }
 
 // queueHCLocked queues, inside Dev.Run, the mixer on the normalized streams at xnp (on the device):
@@ -98,7 +98,7 @@ func (g *GPUBackend) queueHCLocked(xnp uintptr, down, up *Mat, lowRank int, inv 
 	var err error
 	q8 := func(gm *gpuMat, mt *Mat, xp, yp uintptr) {
 		if err == nil {
-			err = g.fn.LaunchLocked([3]uint32{uint32((mt.Rows + 7) / 8), 1, 1}, blk, 0, gm.q.Ptr, gm.s.Ptr, xp, yp, mt.Rows, mt.Cols)
+			err = g.mvLocked(gm, mt, xp, yp)
 		}
 	}
 	q8(gd, down, xnp, h.lo.Ptr)

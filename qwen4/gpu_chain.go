@@ -48,7 +48,7 @@ type gpuChain struct {
 func (g *GPUBackend) enableChain(m *Model) error {
 	c := m.Config
 	w := m.w
-	if g.hc == nil || g.ssm == nil || len(g.iq) != c.NLayer || g.mats[w.output] == nil || g.mats[w.output].q == nil ||
+	if g.hc == nil || g.ssm == nil || len(g.iq) != c.NLayer || !g.mats[w.output].quantized() ||
 		!g.canHC(w.hcHeadDown, w.hcHeadUp) {
 		return nil
 	}
@@ -121,7 +121,7 @@ func (g *GPUBackend) enableChain(m *Model) error {
 }
 
 // q8 reports whether m is on the device in int8.
-func (g *GPUBackend) q8(m *Mat) bool { gm := g.mats[m]; return gm != nil && gm.q != nil }
+func (g *GPUBackend) q8(m *Mat) bool { return g.mats[m].quantized() }
 
 func (g *GPUBackend) canChain(s *State) bool {
 	return ChainDecode && g.chain != nil && UploadMisses && g.ExpertSlots >= 2*g.model.Config.NExpertUsed
@@ -209,8 +209,7 @@ func (g *GPUBackend) chainAttnQKV(lw *layerWeights, q, k, v []float32) {
 		for _, mt := range mats {
 			gm := g.mats[mt]
 			if err == nil {
-				err = g.fn.LaunchLocked([3]uint32{uint32((mt.Rows + 7) / 8), 1, 1}, [3]uint32{256, 1, 1}, 0,
-					gm.q.Ptr, gm.s.Ptr, g.hc.mix.Ptr, g.ybuf.Ptr+uintptr(4*off), mt.Rows, mt.Cols)
+				err = g.mvLocked(gm, mt, g.hc.mix.Ptr, g.ybuf.Ptr+uintptr(4*off))
 			}
 			off += mt.Rows
 		}
@@ -243,8 +242,7 @@ func (g *GPUBackend) chainAttnOut(lw *layerWeights, o []float32) {
 	err := g.Dev.Run(func() error {
 		err := cuda.CopyHtoDLocked(g.xbuf, 0, g.xh, 0, 4*wo.Cols)
 		if err == nil {
-			err = g.fn.LaunchLocked([3]uint32{uint32((wo.Rows + 7) / 8), 1, 1}, [3]uint32{256, 1, 1}, 0,
-				gm.q.Ptr, gm.s.Ptr, g.xbuf.Ptr, g.ybuf.Ptr, wo.Rows, wo.Cols)
+			err = g.mvLocked(gm, wo, g.xbuf.Ptr, g.ybuf.Ptr)
 		}
 		if err == nil {
 			err = ch.comb.LaunchLocked([3]uint32{uint32((c.HC*n + 255) / 256), 1, 1}, [3]uint32{256, 1, 1}, 0,
@@ -345,8 +343,7 @@ func (g *GPUBackend) chainHead(w *weights, logits, res []float32) {
 			err = g.queueHCLocked(ch.xn.Ptr, w.hcHeadDown, w.hcHeadUp, c.HCLowRank, 1/float32(c.HC), c.NEmbd)
 		}
 		if err == nil {
-			err = g.fn.LaunchLocked([3]uint32{uint32((o.Rows + 7) / 8), 1, 1}, [3]uint32{256, 1, 1}, 0,
-				gm.q.Ptr, gm.s.Ptr, g.hc.mix.Ptr, g.ybuf.Ptr, o.Rows, o.Cols)
+			err = g.mvLocked(gm, o, g.hc.mix.Ptr, g.ybuf.Ptr)
 		}
 		if err == nil {
 			err = cuda.CopyDtoHLocked(g.yh, 0, g.ybuf, 0, 4*o.Rows)
